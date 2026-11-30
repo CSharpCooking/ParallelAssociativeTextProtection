@@ -1,0 +1,11 @@
+# Visual Studio
+.vs/
+*.user
+
+# .NET build output
+[Bb]in/
+[Oo]bj/
+
+# Файлы ключей и результаты демо
+protection-key.json
+PrivateText.json
