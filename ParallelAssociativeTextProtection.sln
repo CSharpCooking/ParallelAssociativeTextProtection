@@ -3,11 +3,11 @@ Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
 VisualStudioVersion = 17.0.31903.59
 MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ParallelAssociativeTextProtection", "src\ParallelAssociativeTextProtection\ParallelAssociativeTextProtection.csproj", "{DFCB9EE9-4C62-4C8D-B682-1C037B6C4239}"
+EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{FA649E9A-C5AC-445E-A224-11802E171448}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AssociativeProtection", "src\AssociativeProtection\AssociativeProtection.csproj", "{4D62D19C-C0AF-499D-AC4E-55CF53DEEC0E}"
-EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ParallelAssociativeTextProtection", "src\ParallelAssociativeTextProtection\ParallelAssociativeTextProtection.csproj", "{DFCB9EE9-4C62-4C8D-B682-1C037B6C4239}"
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{279CC6F7-8ACC-46F6-8399-C90B09E08388}"
 EndProject
