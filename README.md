@@ -39,6 +39,7 @@ src/ParallelAssociativeTextProtection/  консольное приложени�
   TextProtector.cs                      разбиение на блоки, regex, Parallel, JSON
   Program.cs                            команды keygen / protect / restore / демо
 tests/AssociativeProtection.Tests/      xUnit-тесты
+  TestData/                             текст О. Селянкина «Когда труба зовёт» для проверки на большом объёме
 ```
 
 ## Сборка и запуск
@@ -56,6 +57,11 @@ dotnet run --project src/ParallelAssociativeTextProtection -- keygen  --key key.
 dotnet run --project src/ParallelAssociativeTextProtection -- protect --key key.json --in text.txt --out protected.json --regex "\d+" --block-size 7
 dotnet run --project src/ParallelAssociativeTextProtection -- restore --key key.json --in protected.json --out restored.txt
 ```
+
+Тест `LargeTextTests` защищает в книге все слова, оканчивающиеся на «!»
+(`\w+!`, 394 слова), при размере блока 7 и 1000, и проверяет: число закрытых
+фрагментов, отсутствие этих слов в открытом JSON и точное восстановление текста
+с ключом из файла.
 
 Файл ключа — секрет. Восстановление с чужим ключом не выдаёт ошибку, а даёт
 бессмысленный текст: при дихотомических масках любой контейнер распознаётся
