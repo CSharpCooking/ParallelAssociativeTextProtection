@@ -23,18 +23,18 @@ public class LargeTextTests
         var expectedWords = Regex.Matches(text, ExclamationWordRegex).Select(m => m.Value).ToList();
         Assert.True(expectedWords.Count > 300, "В тексте должно быть много слов с «!».");
 
-        var codec = new AssociativeCodec();
-        codec.CreateKey();
+        var key = ProtectionKey.Create();
 
         var dir = Directory.CreateTempSubdirectory().FullName;
         try
         {
             var keyPath = Path.Combine(dir, "key.json");
             var dataPath = Path.Combine(dir, "book.json");
-            ProtectionKeyFile.FromCodec(codec).Save(keyPath);
+            ProtectionKeyFile.FromKey(key).Save(keyPath);
 
-            var fragments = TextProtector.Protect(text, ExclamationWordRegex, blockSize, codec);
-            TextProtector.Save(fragments, dataPath);
+            var document = TextProtector.Protect(text, ExclamationWordRegex, blockSize, key);
+            var fragments = document.Fragments;
+            TextProtector.Save(document, dataPath);
 
             // 1. Защищено ровно столько фрагментов, сколько слов с «!» в тексте.
             Assert.Equal(expectedWords.Count, fragments.Count(f => f.IsPrivateText));
@@ -47,13 +47,14 @@ public class LargeTextTests
             Assert.DoesNotContain(expectedWords, w => json.Contains(w));
 
             // 4. С ключом, прочитанным из файла, текст восстанавливается побайтно.
-            var restoringCodec = ProtectionKeyFile.LoadCodec(keyPath);
+            // Перед раскрытием проверяется HMAC каждого фрагмента и документа.
+            var restoringKey = ProtectionKeyFile.LoadKey(keyPath);
             var loaded = TextProtector.Load(dataPath);
-            Assert.Equal(text, TextProtector.Restore(loaded, restoringCodec));
+            Assert.Equal(text, TextProtector.Restore(loaded, restoringKey));
 
             // 5. Раскрытые закрытые фрагменты — это в точности слова с «!» (как мультимножество).
-            var disclosed = loaded.Where(f => f.IsPrivateText)
-                .Select(f => TextProtector.Decrypt(f.Text, restoringCodec))
+            var disclosed = loaded.Fragments.Where(f => f.IsPrivateText)
+                .Select(f => TextProtector.RevealFragment(loaded, f, restoringKey).Text)
                 .OrderBy(w => w, StringComparer.Ordinal);
             Assert.Equal(expectedWords.OrderBy(w => w, StringComparer.Ordinal), disclosed);
         }
