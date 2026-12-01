@@ -24,6 +24,7 @@ int Run(string[] a)
 {
     var command = a[0].ToLowerInvariant();
     var opts = ParseOptions(a.Skip(1).ToArray());
+    bool Flag(string name) => opts.ContainsKey(name);
     string Opt(string name, string? def = null) =>
         opts.TryGetValue(name, out var v) ? v : def ?? throw new ArgumentException($"Не задан параметр --{name}.");
 
@@ -40,22 +41,37 @@ int Run(string[] a)
         case "protect":
         {
             var key = ProtectionKeyFile.LoadKey(Opt("key"));
-            var text = File.ReadAllText(Opt("in"));
+            var options = new ProtectionOptions
+            {
+                Regex = Opt("regex", DefaultRegex),
+                BlockSize = int.Parse(Opt("block-size", DefaultBlockSize.ToString())),
+                Padding = int.Parse(Opt("pad", "16")),
+                Compress = !Flag("no-compress"),
+                MaxDegreeOfParallelism = int.Parse(Opt("threads", "-1")),
+            };
             var sw = Stopwatch.StartNew();
-            var document = TextProtector.Protect(text, Opt("regex", DefaultRegex),
-                int.Parse(Opt("block-size", DefaultBlockSize.ToString())), key);
-            var fragments = document.Fragments;
-            TextProtector.Save(document, Opt("out"));
-            Console.WriteLine($"Фрагментов: {fragments.Count}, защищено: {fragments.Count(f => f.IsPrivateText)}, " +
-                              $"время: {sw.ElapsedMilliseconds} мс. Результат: {Opt("out")}");
+            var stats = TextProtector.ProtectFile(Opt("in"), Opt("out"), key, options);
+            Console.WriteLine($"Символов: {stats.Chars}, фрагментов: {stats.Fragments}, защищено: {stats.PrivateFragments}, " +
+                              $"кусков: {stats.Chunks}, время: {sw.ElapsedMilliseconds} мс.");
+            Console.WriteLine($"Размер: {new FileInfo(Opt("in")).Length} -> {new FileInfo(Opt("out")).Length} байт. Результат: {Opt("out")}");
             return 0;
         }
         case "restore":
         {
             var key = ProtectionKeyFile.LoadKey(Opt("key"));
-            var text = TextProtector.Restore(TextProtector.Load(Opt("in")), key);
-            if (opts.TryGetValue("out", out var outPath)) File.WriteAllText(outPath, text);
-            else Console.Write(text);
+            int threads = int.Parse(Opt("threads", "-1"));
+            if (opts.TryGetValue("out", out var outPath))
+            {
+                var sw = Stopwatch.StartNew();
+                var stats = TextProtector.RestoreFile(Opt("in"), outPath, key, threads);
+                Console.WriteLine($"Восстановлено символов: {stats.Chars}, время: {sw.ElapsedMilliseconds} мс. Результат: {outPath}");
+            }
+            else
+            {
+                // В консоль текст выводится по мере проверки кусков.
+                using var input = File.OpenRead(Opt("in"));
+                TextProtector.Restore(input, Console.Out, key, threads);
+            }
             return 0;
         }
         default:
@@ -73,23 +89,24 @@ int Demo()
         признаваемый величайшим шахматистом.
         """;
     const string keyPath = "protection-key.json";
-    const string protectedPath = "PrivateText.json";
+    const string protectedPath = "PrivateText.hxap";
 
     var key = ProtectionKey.Create();
     ProtectionKeyFile.FromKey(key).Save(keyPath);
 
-    var document = TextProtector.Protect(sourceText, DefaultRegex, DefaultBlockSize, key);
-    TextProtector.Save(document, protectedPath);
+    File.WriteAllBytes(protectedPath, TextProtector.Protect(sourceText, key,
+        new ProtectionOptions { Regex = DefaultRegex, BlockSize = DefaultBlockSize }));
 
     // Восстановление с ключом, заново прочитанным из файла, — как в отдельном запуске.
-    // Перед раскрытием проверяется HMAC каждого фрагмента и документа.
-    var restored = TextProtector.Restore(TextProtector.Load(protectedPath), ProtectionKeyFile.LoadKey(keyPath));
+    // Перед раскрытием проверяется HMAC каждого куска и всего документа.
+    var restored = TextProtector.Restore(File.ReadAllBytes(protectedPath), ProtectionKeyFile.LoadKey(keyPath));
 
     Console.WriteLine(restored);
     Console.WriteLine();
-    Console.WriteLine($"Ключ: {keyPath}; защищённый текст: {protectedPath}");
+    Console.WriteLine($"Ключ: {keyPath}; защищённый текст: {protectedPath} ({new FileInfo(protectedPath).Length} байт, " +
+                      $"исходный текст {Encoding.UTF8.GetByteCount(sourceText)} байт)");
     Console.WriteLine($"Контейнер на 1 байт: {key.Codec.HiddenByteLength} байт (2 × {key.Codec.EtalonLength} бит); " +
-                      "гамма AES-256-CTR, целостность HMAC-SHA256");
+                      "гамма AES-256-CTR, целостность HMAC-SHA256, дополнение фрагментов до 16 байт");
     Console.WriteLine(restored == sourceText ? "Проверка: текст восстановлен без изменений." : "Проверка: ОШИБКА, текст отличается!");
     return restored == sourceText ? 0 : 3;
 }
@@ -99,9 +116,13 @@ static Dictionary<string, string> ParseOptions(string[] a)
     var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     for (int i = 0; i < a.Length; i++)
     {
-        if (!a[i].StartsWith("--") || i + 1 >= a.Length)
+        if (!a[i].StartsWith("--"))
             throw new ArgumentException($"Неверный аргумент: {a[i]}");
-        result[a[i][2..]] = a[++i];
+        // Флаг без значения (--no-compress) или параметр со значением (--pad 16).
+        if (i + 1 >= a.Length || a[i + 1].StartsWith("--"))
+            result[a[i][2..]] = "";
+        else
+            result[a[i][2..]] = a[++i];
     }
     return result;
 }
@@ -110,6 +131,11 @@ static void PrintUsage() => Console.WriteLine("""
     Использование:
       ParallelAssociativeTextProtection                     демо: ключ, защита, восстановление, проверка
       ParallelAssociativeTextProtection keygen  --key key.json
-      ParallelAssociativeTextProtection protect --key key.json --in text.txt --out protected.json [--regex "\d+"] [--block-size 7]
-      ParallelAssociativeTextProtection restore --key key.json --in protected.json [--out restored.txt]
+      ParallelAssociativeTextProtection protect --key key.json --in text.txt --out text.hxap
+                                        [--regex "\d+"] [--block-size 7] [--pad 16] [--no-compress] [--threads N]
+      ParallelAssociativeTextProtection restore --key key.json --in text.hxap [--out restored.txt] [--threads N]
+
+    --pad N       длина закрытых фрагментов округляется до кратной N байт (1 — без дополнения)
+    --no-compress не сжимать закрытые фрагменты
+    --threads N   число потоков (1 — последовательно, по умолчанию все ядра)
     """);

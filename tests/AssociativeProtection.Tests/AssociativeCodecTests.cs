@@ -141,12 +141,57 @@ public class AssociativeCodecTests
         Assert.Throws<EndOfStreamException>(() => r.ReadByte());
     }
 
+    [Fact]
+    public void FastHide_MatchesBitVectorFormula()
+    {
+        // Побайтное скрытие и раскрытие совместимы с векторной формулой прототипа.
+        var s = NewCodec();
+        int len = s.ContainerByteLength;
+        for (int b = 0; b < 256; b++)
+        {
+            var hidden = s.HideByte((byte)b);
+            Assert.Equal(b >> 4, s.DiscloseEtalon(new BitVectorLib.BitVector(hidden[..len], s.EtalonLength)));
+            Assert.Equal(b & 0x0F, s.DiscloseEtalon(new BitVectorLib.BitVector(hidden[len..], s.EtalonLength)));
+
+            var viaVectors = s.HideEtalon(b >> 4).ToByteArray().Concat(s.HideEtalon(b & 0x0F).ToByteArray()).ToArray();
+            Assert.Equal((byte)b, s.DiscloseByte(viaVectors));
+        }
+    }
+
+    [Fact]
+    public void Hide_Disclose_Bulk()
+    {
+        var s = NewCodec();
+        var data = RandomNumberGenerator.GetBytes(5000);
+        var hidden = s.Hide(data);
+        Assert.Equal(data.Length * 66, hidden.Length);
+        Assert.Equal(data, s.Disclose(hidden));
+        hidden[^1] ^= 0xFF; // может остаться распознаваемым, но не обязано
+        Assert.Throws<InvalidOperationException>(() => s.Disclose(hidden[..^1]));
+    }
+
+    [Fact]
+    public void KeyedGamma_Offset_IsSliceOfTheSameStream()
+    {
+        var k = RandomNumberGenerator.GetBytes(KeyedGamma.KeyLength);
+        var iv = RandomNumberGenerator.GetBytes(KeyedGamma.CounterLength);
+        iv[15] = 0xFE; // перенос при сдвиге
+        var full = new byte[200];
+        KeyedGamma.Apply(k, iv, full);
+        foreach (var (offset, length) in new[] { (0, 5), (3, 20), (16, 16), (17, 100), (31, 1), (150, 50) })
+        {
+            var part = new byte[length];
+            KeyedGamma.Apply(k, iv, part, offset);
+            Assert.Equal(full.AsSpan(offset, length).ToArray(), part);
+        }
+    }
+
     [Theory]
     [InlineData(@"\d+", 7)]
     [InlineData(@"\d+", 1)]
     [InlineData(@"[А-ЯЁ][а-яё]+", 20)]
     [InlineData(@"\p{Lu}{2,}", 3)]
-    public void ProtectRestore_RoundTrip_ThroughJsonAndSavedKey(string regex, int blockSize)
+    public void ProtectRestore_RoundTrip_ThroughFilesAndSavedKey(string regex, int blockSize)
     {
         const string text = "Гарри Каспаров (род. 13 апреля 1963, Баку, СССР) — 13-й чемпион мира.\r\nТел: +7 999 123-45-67 😀";
         var a = ProtectionKey.Create();
@@ -154,14 +199,16 @@ public class AssociativeCodecTests
         try
         {
             var keyPath = Path.Combine(dir, "key.json");
-            var dataPath = Path.Combine(dir, "data.json");
+            var textPath = Path.Combine(dir, "text.txt");
+            var dataPath = Path.Combine(dir, "data.hxap");
+            var restoredPath = Path.Combine(dir, "restored.txt");
             ProtectionKeyFile.FromKey(a).Save(keyPath);
+            File.WriteAllText(textPath, text);
 
-            var document = TextProtector.Protect(text, regex, blockSize, a);
-            TextProtector.Save(document, dataPath);
-
-            var restored = TextProtector.Restore(TextProtector.Load(dataPath), ProtectionKeyFile.LoadKey(keyPath));
-            Assert.Equal(text, restored);
+            TextProtector.ProtectFile(textPath, dataPath, a, new ProtectionOptions { Regex = regex, BlockSize = blockSize });
+            TextProtector.RestoreFile(dataPath, restoredPath, ProtectionKeyFile.LoadKey(keyPath));
+            Assert.Equal(text, File.ReadAllText(restoredPath));
+            Assert.Equal(4, Directory.GetFiles(dir).Length); // key, text, data, restored — временных файлов не осталось
         }
         finally { Directory.Delete(dir, true); }
     }
@@ -170,48 +217,48 @@ public class AssociativeCodecTests
     public void ProtectRestore_EmptyText()
     {
         var key = ProtectionKey.Create();
-        var document = TextProtector.Protect("", @"\d+", 7, key);
-        Assert.Empty(document.Fragments);
-        Assert.Equal("", TextProtector.Restore(document, key));
+        var data = TextProtector.Protect("", key);
+        Assert.Empty(ProtectedDocument.FromBytes(data).Chunks);
+        Assert.Equal("", TextProtector.Restore(data, key));
     }
 
     [Fact]
     public void Protect_HidesMatchesAndKeepsTheRestOpen()
     {
-        var fragments = TextProtector.Protect("Код 4815 и 162342 тут", @"\d+", 7, ProtectionKey.Create()).Fragments;
+        var key = ProtectionKey.Create();
+        var data = TextProtector.Protect("Код 4815 и 162342 тут", key, new ProtectionOptions { Regex = @"\d+" });
+        var fragments = ProtectedDocument.FromBytes(data).Fragments.ToList();
 
-        Assert.Equal(2, fragments.Count(f => f.IsPrivateText));
-        Assert.DoesNotContain(fragments, f => f.Text.Contains("4815") || f.Text.Contains("162342"));
-        Assert.Contains(fragments, f => !f.IsPrivateText && f.Text.Contains("Код"));
+        Assert.Equal(2, fragments.Count(f => f.IsPrivate));
+        Assert.All(fragments.Where(f => f.IsPrivate), f => Assert.Null(f.Text));
+        Assert.DoesNotContain(fragments, f => f.Text is not null && (f.Text.Contains("4815") || f.Text.Contains("162342")));
+        Assert.Contains(fragments, f => !f.IsPrivate && f.Text!.Contains("Код"));
     }
 
     [Fact]
     public void Gamma_HidesPlaintextEvenFromMasksAlone()
     {
         // Одних масок (без секрета) недостаточно: под ассоциативным слоем лежит гамма,
-        // и одинаковые цифры дают разные полубайты.
+        // и одинаковые цифры дают разные байты.
         var key = ProtectionKey.Create();
         var number = new string('7', 64);
-        var fragment = Assert.Single(TextProtector.Protect(number, @"\d+", 1000, key).Fragments, f => f.IsPrivateText);
+        var data = TextProtector.Protect(number, key, new ProtectionOptions { BlockSize = 1000, Compress = false });
+        var fragment = Assert.Single(ProtectedDocument.FromBytes(data).Fragments, f => f.IsPrivate);
 
-        var underlying = new MemoryStream();
-        using (var r = new AssociativeStream(new MemoryStream(Convert.FromBase64String(fragment.Text)), key.Codec))
-            r.CopyTo(underlying);
-
-        var bytes = underlying.ToArray();
-        Assert.Equal(64, bytes.Length);
-        Assert.NotEqual(Encoding.UTF8.GetBytes(number), bytes);
-        Assert.True(bytes.Distinct().Count() > 16, "Гамма должна давать разные байты для одинаковых символов.");
+        var underlying = key.Codec.Disclose(fragment.Hidden);
+        Assert.True(underlying.Length >= 2 + 1 + 64);
+        Assert.False(underlying.AsSpan().IndexOf(Encoding.UTF8.GetBytes(number)) >= 0);
+        Assert.True(underlying.Distinct().Count() > 16, "Гамма должна давать разные байты для одинаковых символов.");
     }
 
     [Fact]
     public void Protect_SameText_GivesDifferentOutputEachTime()
     {
         var key = ProtectionKey.Create();
-        var a = TextProtector.Protect("12345", @"\d+", 7, key);
-        var b = TextProtector.Protect("12345", @"\d+", 7, key);
+        var a = ProtectedDocument.FromBytes(TextProtector.Protect("12345", key));
+        var b = ProtectedDocument.FromBytes(TextProtector.Protect("12345", key));
         Assert.NotEqual(a.DocumentId, b.DocumentId);
-        Assert.NotEqual(a.Fragments[0].Nonce, b.Fragments[0].Nonce);
-        Assert.NotEqual(a.Fragments[0].Text, b.Fragments[0].Text);
+        Assert.NotEqual(a.Chunks[0].Nonce, b.Chunks[0].Nonce);
+        Assert.NotEqual(a.Fragments.Single().Hidden, b.Fragments.Single().Hidden);
     }
 }

@@ -1,333 +1,362 @@
 using System.Buffers.Binary;
-using System.Collections.Concurrent;
+using System.IO.Compression;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Encodings.Web;
-using System.Text.Json;
 using System.Text.RegularExpressions;
-using System.Text.Unicode;
-using System.Runtime.ExceptionServices;
 using AssociativeProtection;
 
 namespace ParallelAssociativeTextProtection;
 
-/// <summary>
-/// Фрагмент защищённого документа. <see cref="Nonce"/> — случайное начальное значение
-/// счётчика гаммы (16 байт, Base64); <see cref="Id"/> — скрытые позиции (блок, совпадение);
-/// <see cref="Text"/> — скрытый (Base64) или открытый текст; <see cref="Mac"/> — HMAC-SHA256.
-/// </summary>
-public sealed record ProtectedFragment(bool IsPrivateText, string Nonce, string Id, string Text, string Mac);
+/// <summary>Итог защиты или восстановления.</summary>
+public sealed record ProtectionStats(long Chars, long Chunks, long Fragments, long PrivateFragments);
 
-/// <summary>
-/// Защищённый документ: идентификатор документа, HMAC самого документа
-/// (идентификатор и число фрагментов) и фрагменты в случайном порядке.
-/// </summary>
-public sealed record ProtectedDocument(string Format, string DocumentId, string Mac, List<ProtectedFragment> Fragments);
+/// <summary>Раскрытый фрагмент: кусок, порядковый номер в куске, признак закрытости, текст.</summary>
+public sealed record RevealedFragment(long Chunk, int Sequence, bool IsPrivate, string Text);
 
 /// <summary>
 /// Выборочная защита текста: фрагменты, совпавшие с регулярным выражением,
-/// скрываются, остальные хранятся открыто. Позиции всех фрагментов (блок,
-/// совпадение) скрываются всегда.
+/// скрываются, остальные хранятся открыто. Порядок всех фрагментов скрыт.
 /// </summary>
 /// <remarks>
-/// Каждый фрагмент: позиции и закрытый текст сначала складываются с ключевой
-/// гаммой AES-256-CTR (своё случайное начальное значение счётчика на фрагмент),
-/// затем каждый байт скрывается ассоциативно в двух контейнерах. HMAC-SHA256
-/// фрагмента охватывает идентификатор документа, число фрагментов, признак
-/// закрытости, начальное значение счётчика, скрытый Id и текст. Поэтому изменение
-/// любого поля, перенос Id или текста в другой фрагмент, удаление, дублирование,
-/// подстановка фрагмента из другого документа и неверный ключ дают
-/// <see cref="ProtectionIntegrityException"/>, а не искажённый текст.
+/// Текст читается потоком и обрабатывается порциями (<see cref="ProtectionOptions.BatchChars"/>
+/// символов); порция делится на куски не более чем по 65 535 фрагментов. Внутри куска:
+/// <list type="number">
+/// <item>блоки параллельно делятся регулярным выражением на совпадения и остальной текст;</item>
+/// <item>каждому фрагменту присваивается порядковый номер в куске (2 байта), закрытый текст
+/// сжимается (если это выгодно) и дополняется до кратной <see cref="ProtectionOptions.Padding"/> длины;</item>
+/// <item>фрагменты перемешиваются (<see cref="RandomNumberGenerator.Shuffle{T}(Span{T})"/>);</item>
+/// <item>номер и тело закрываются гаммой AES-256-CTR (одно случайное начальное значение
+/// счётчика на кусок, у каждого фрагмента свой непересекающийся участок гаммы) и
+/// ассоциативно скрываются в контейнерах — параллельно;</item>
+/// <item>кусок записывается с HMAC-SHA256 (см. <see cref="ProtectedFile"/>).</item>
+/// </list>
+/// Восстановление читает кусок, проверяет HMAC, параллельно раскрывает фрагменты, упорядочивает
+/// их по номеру и сразу пишет текст — весь документ в памяти не держится.
 /// </remarks>
 public static class TextProtector
 {
-    public const string Format = "hex16-associative/2";
+    public const string Format = ProtectedFile.FormatName;
 
-    private const int DocumentIdLength = 16;
-    private const int IdLength = 8;
-    private static readonly byte[] DocumentDomain = Encoding.ASCII.GetBytes(Format + " document");
-    private static readonly byte[] FragmentDomain = Encoding.ASCII.GetBytes(Format + " fragment");
+    private const int CompressThreshold = 32;
 
-    public static readonly JsonSerializerOptions JsonOptions = new()
+    public static ProtectionStats Protect(TextReader input, Stream output, ProtectionKey key, ProtectionOptions? options = null)
     {
-        WriteIndented = true,
-        Encoder = JavaScriptEncoder.Create(UnicodeRanges.All),
-    };
-
-    public static ProtectedDocument Protect(string text, string baseRegex, int blockSize, ProtectionKey key,
-        char[]? separators = null)
-    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(key);
-        separators ??= new[] { ' ' };
-        var blocks = SplitText(text, separators, blockSize);
+        options ??= new ProtectionOptions();
+        options.Validate();
+
         // Группа 1 — совпадение с базовым выражением, группа 2 — участок без совпадений.
-        var regex = new Regex($@"({baseRegex})|((.(?!{baseRegex}))*.)", RegexOptions.Singleline);
+        var regex = new Regex($@"({options.Regex})|((.(?!{options.Regex}))*.)", RegexOptions.Singleline | RegexOptions.Compiled);
+        var parallel = new ParallelOptions { MaxDegreeOfParallelism = options.MaxDegreeOfParallelism };
+        var documentId = RandomNumberGenerator.GetBytes(ProtectedFile.DocumentIdLength);
+        var reader = new TextBlockReader(input, options.Separators, options.BlockSize);
 
-        var parts = new ConcurrentBag<(int Block, int Match, bool IsPrivate, string Value)>();
+        ProtectedFile.WriteHeader(output, documentId);
+        long chunkIndex = 0, fragmentCount = 0, privateCount = 0;
 
-        Parallel.ForEach(blocks, (block, _, blockIndex) =>
+        while (true)
         {
-            var matches = regex.Matches(block).ToList();
-            Parallel.ForEach(matches, (match, _, matchIndex) =>
-                parts.Add(((int)blockIndex, (int)matchIndex, match.Groups[1].Success, match.Value)));
-        });
+            var blocks = reader.ReadBatch(options.BatchChars);
+            if (blocks.Count == 0) break;
 
-        // Число фрагментов входит в HMAC каждого фрагмента, поэтому сначала собираем все части.
-        var items = parts.ToArray();
-        var documentId = RandomNumberGenerator.GetBytes(DocumentIdLength);
-        var fragments = new ProtectedFragment[items.Length];
-        Parallel.For(0, items.Length, i =>
-        {
-            var p = items[i];
-            fragments[i] = Seal(p.Block, p.Match, p.IsPrivate, p.Value, documentId, items.Length, key);
-        });
-
-        // ConcurrentBag не гарантирует случайного порядка, поэтому перемешиваем явно.
-        RandomNumberGenerator.Shuffle(fragments.AsSpan());
-
-        return new ProtectedDocument(
-            Format,
-            Convert.ToBase64String(documentId),
-            Convert.ToBase64String(DocumentMac(key, documentId, fragments.Length)),
-            fragments.ToList());
-    }
-
-    public static string Restore(ProtectedDocument document, ProtectionKey key)
-    {
-        var (documentId, fragments) = OpenDocument(document, key);
-
-        var parts = new (int Block, int Match, string Text)[fragments.Count];
-        Exception? failure = null;
-        Parallel.For(0, fragments.Count, (i, state) =>
-        {
-            try { parts[i] = Open(fragments[i], documentId, fragments.Count, key); }
-            catch (Exception ex)
+            var parts = new List<(bool IsPrivate, string Value)>[blocks.Count];
+            For(blocks.Count, parallel, b =>
             {
-                Interlocked.CompareExchange(ref failure, ex, null);
-                state.Stop();
+                var list = new List<(bool, string)>();
+                foreach (Match m in regex.Matches(blocks[b]))
+                    list.Add((m.Groups[1].Success, m.Value));
+                parts[b] = list;
+            });
+
+            // Куски не более options.ChunkFragments фрагментов, границы — по блокам.
+            var chunk = new List<(bool IsPrivate, string Value)>();
+            foreach (var list in parts)
+            {
+                if (list.Count > options.ChunkFragments)
+                    throw new InvalidOperationException(
+                        $"Блок дал {list.Count} фрагментов, больше допустимого в куске ({options.ChunkFragments}).");
+                if (chunk.Count + list.Count > options.ChunkFragments)
+                {
+                    WriteChunk(output, key, documentId, chunkIndex++, chunk, options, parallel);
+                    chunk = new List<(bool IsPrivate, string Value)>();
+                }
+                chunk.AddRange(list);
+                fragmentCount += list.Count;
+                privateCount += list.Count(p => p.Item1);
             }
-        });
-        if (failure is not null)
-            ExceptionDispatchInfo.Throw(failure);
-
-        // Все HMAC верны, число фрагментов совпадает; остаётся исключить повтор
-        // фрагмента на месте удалённого.
-        var seen = new HashSet<(int, int)>();
-        foreach (var p in parts)
-            if (!seen.Add((p.Block, p.Match)))
-                throw new ProtectionIntegrityException("Проверка целостности не пройдена: фрагмент повторяется.");
-
-        return string.Concat(parts.OrderBy(p => p.Block).ThenBy(p => p.Match).Select(p => p.Text));
-    }
-
-    /// <summary>Проверяет и раскрывает один фрагмент документа.</summary>
-    public static (int Block, int Match, string Text) RevealFragment(ProtectedDocument document,
-        ProtectedFragment fragment, ProtectionKey key)
-    {
-        var (documentId, fragments) = OpenDocument(document, key);
-        return Open(fragment, documentId, fragments.Count, key);
-    }
-
-    public static void Save(ProtectedDocument document, string path) =>
-        File.WriteAllText(path, JsonSerializer.Serialize(document, JsonOptions));
-
-    public static ProtectedDocument Load(string path)
-    {
-        var json = File.ReadAllText(path);
-        using (var probe = JsonDocument.Parse(json))
-        {
-            if (probe.RootElement.ValueKind == JsonValueKind.Array)
-                throw new InvalidDataException(
-                    "Файл создан прежней версией (массив фрагментов без контроля целостности) и не читается. " +
-                    "Восстановите его прежней версией программы и защитите заново.");
+            if (chunk.Count > 0)
+                WriteChunk(output, key, documentId, chunkIndex++, chunk, options, parallel);
         }
 
-        return JsonSerializer.Deserialize<ProtectedDocument>(json, JsonOptions)
-               ?? throw new InvalidDataException("Пустой защищённый файл.");
+        ProtectedFile.WriteEnd(output, chunkIndex);
+        output.Write(ProtectedFile.EndMac(key, documentId, chunkIndex));
+        output.Flush();
+        return new ProtectionStats(reader.CharsRead, chunkIndex, fragmentCount, privateCount);
     }
 
-    private static (byte[] DocumentId, List<ProtectedFragment> Fragments) OpenDocument(ProtectedDocument document,
-        ProtectionKey key)
+    public static ProtectionStats Restore(Stream input, TextWriter output, ProtectionKey key, int maxDegreeOfParallelism = -1)
     {
-        ArgumentNullException.ThrowIfNull(document);
-        ArgumentNullException.ThrowIfNull(key);
-        if (document.Format != Format)
-            throw new InvalidDataException($"Неизвестный формат защищённого файла: {document.Format ?? "(не указан)"}.");
-        if (document.Fragments is null)
-            throw new ProtectionIntegrityException("Проверка целостности не пройдена: нет списка фрагментов.");
-
-        var documentId = DecodeBase64(document.DocumentId);
-        if (documentId.Length != DocumentIdLength ||
-            !MacEquals(DocumentMac(key, documentId, document.Fragments.Count), document.Mac))
-            throw new ProtectionIntegrityException();
-
-        return (documentId, document.Fragments);
-    }
-
-    private static ProtectedFragment Seal(int block, int match, bool isPrivate, string value,
-        byte[] documentId, int total, ProtectionKey key)
-    {
-        var nonce = RandomNumberGenerator.GetBytes(KeyedGamma.CounterLength);
-        int textLength = isPrivate ? Encoding.UTF8.GetByteCount(value) : 0;
-
-        // Id и закрытый текст закрываются одной гаммой: Id — первые 8 байт, текст — остальные.
-        var payload = new byte[IdLength + textLength];
-        BinaryPrimitives.WriteInt32LittleEndian(payload, block);
-        BinaryPrimitives.WriteInt32LittleEndian(payload.AsSpan(4), match);
-        if (isPrivate)
-            Encoding.UTF8.GetBytes(value, payload.AsSpan(IdLength));
-        key.ApplyGamma(nonce, payload);
-
-        var hiddenId = Hide(payload.AsSpan(0, IdLength), key.Codec);
-        byte[] textData;
-        string text;
-        if (isPrivate)
+        ArgumentNullException.ThrowIfNull(output);
+        long chars = 0, chunks = 0, fragments = 0, priv = 0;
+        foreach (var texts in RestoreChunks(input, key, maxDegreeOfParallelism))
         {
-            textData = Hide(payload.AsSpan(IdLength), key.Codec);
-            text = Convert.ToBase64String(textData);
+            chunks++;
+            foreach (var f in texts)
+            {
+                output.Write(f.Text);
+                chars += f.Text.Length;
+                fragments++;
+                if (f.IsPrivate) priv++;
+            }
         }
-        else
-        {
-            textData = Encoding.UTF8.GetBytes(value);
-            text = value;
-        }
-        CryptographicOperations.ZeroMemory(payload);
-
-        var mac = FragmentMac(key, documentId, total, isPrivate, nonce, hiddenId, textData);
-        return new ProtectedFragment(isPrivate, Convert.ToBase64String(nonce), Convert.ToBase64String(hiddenId), text,
-            Convert.ToBase64String(mac));
+        output.Flush();
+        return new ProtectionStats(chars, chunks, fragments, priv);
     }
 
-    private static (int Block, int Match, string Text) Open(ProtectedFragment f, byte[] documentId, int total,
-        ProtectionKey key)
+    /// <summary>
+    /// Раскрывает все фрагменты (в порядке текста). Каждый кусок проверяется по HMAC до раскрытия.
+    /// Последовательность выдаёт куски по мере чтения: при ошибке в середине файла уже выданные
+    /// данные нужно отбросить.
+    /// </summary>
+    public static IEnumerable<RevealedFragment> RevealFragments(Stream input, ProtectionKey key, int maxDegreeOfParallelism = -1) =>
+        RestoreChunks(input, key, maxDegreeOfParallelism).SelectMany(x => x);
+
+    /// <summary>Защищает строку целиком в памяти.</summary>
+    public static byte[] Protect(string text, ProtectionKey key, ProtectionOptions? options = null)
     {
-        if (f is null || f.Text is null)
-            throw new ProtectionIntegrityException("Проверка целостности не пройдена: фрагмент повреждён.");
-
-        var nonce = DecodeBase64(f.Nonce);
-        var hiddenId = DecodeBase64(f.Id);
-        var textData = f.IsPrivateText ? DecodeBase64(f.Text) : Encoding.UTF8.GetBytes(f.Text);
-
-        // Сначала проверка HMAC (encrypt-then-MAC), и только потом раскрытие.
-        if (nonce.Length != KeyedGamma.CounterLength ||
-            !MacEquals(FragmentMac(key, documentId, total, f.IsPrivateText, nonce, hiddenId, textData), f.Mac))
-            throw new ProtectionIntegrityException();
-
-        byte[] payload;
-        try
-        {
-            var id = Disclose(hiddenId, key.Codec);
-            if (id.Length != IdLength)
-                throw new InvalidDataException("Повреждён идентификатор фрагмента.");
-            var body = f.IsPrivateText ? Disclose(textData, key.Codec) : Array.Empty<byte>();
-            payload = new byte[IdLength + body.Length];
-            id.CopyTo(payload, 0);
-            body.CopyTo(payload, IdLength);
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or EndOfStreamException)
-        {
-            throw new InvalidDataException("Не удалось раскрыть фрагмент: " + ex.Message, ex);
-        }
-
-        key.ApplyGamma(nonce, payload);
-        int block = BinaryPrimitives.ReadInt32LittleEndian(payload);
-        int match = BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(4));
-        string text = f.IsPrivateText ? Encoding.UTF8.GetString(payload, IdLength, payload.Length - IdLength) : f.Text;
-        CryptographicOperations.ZeroMemory(payload);
-        return (block, match, text);
-    }
-
-    private static byte[] DocumentMac(ProtectionKey key, byte[] documentId, int total)
-    {
-        using var h = key.CreateMac();
-        h.AppendData(DocumentDomain);
-        h.AppendData(documentId);
-        AppendInt32(h, total);
-        return h.GetHashAndReset();
-    }
-
-    private static byte[] FragmentMac(ProtectionKey key, byte[] documentId, int total, bool isPrivate,
-        byte[] nonce, byte[] hiddenId, byte[] textData)
-    {
-        using var h = key.CreateMac();
-        h.AppendData(FragmentDomain);
-        h.AppendData(documentId);
-        AppendInt32(h, total);
-        h.AppendData(new[] { isPrivate ? (byte)1 : (byte)0 });
-        AppendBlock(h, nonce);
-        AppendBlock(h, hiddenId);
-        AppendBlock(h, textData);
-        return h.GetHashAndReset();
-    }
-
-    private static void AppendInt32(IncrementalHash h, int value)
-    {
-        Span<byte> b = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(b, value);
-        h.AppendData(b);
-    }
-
-    /// <summary>Поле с префиксом длины, чтобы границы полей нельзя было сдвинуть.</summary>
-    private static void AppendBlock(IncrementalHash h, byte[] data)
-    {
-        AppendInt32(h, data.Length);
-        h.AppendData(data);
-    }
-
-    private static bool MacEquals(byte[] expected, string? actualBase64)
-    {
-        if (actualBase64 is null) return false;
-        Span<byte> actual = stackalloc byte[64];
-        return Convert.TryFromBase64String(actualBase64, actual, out int n) && n == expected.Length &&
-               CryptographicOperations.FixedTimeEquals(expected, actual[..n]);
-    }
-
-    private static byte[] DecodeBase64(string? value)
-    {
-        if (value is null)
-            throw new ProtectionIntegrityException("Проверка целостности не пройдена: отсутствует поле фрагмента.");
-        try { return Convert.FromBase64String(value); }
-        catch (FormatException ex)
-        {
-            throw new ProtectionIntegrityException("Проверка целостности не пройдена: поле повреждено (не Base64).", ex);
-        }
-    }
-
-    private static byte[] Hide(ReadOnlySpan<byte> data, AssociativeCodec codec)
-    {
-        using var ms = new MemoryStream(data.Length * codec.HiddenByteLength);
-        using (var s = new AssociativeStream(ms, codec, leaveOpen: true))
-            s.Write(data);
+        var ms = new MemoryStream();
+        Protect(new StringReader(text), ms, key, options);
         return ms.ToArray();
     }
 
-    private static byte[] Disclose(byte[] hidden, AssociativeCodec codec)
+    /// <summary>Восстанавливает строку из защищённых данных в памяти.</summary>
+    public static string Restore(byte[] data, ProtectionKey key, int maxDegreeOfParallelism = -1)
     {
-        using var input = new AssociativeStream(new MemoryStream(hidden), codec);
-        using var output = new MemoryStream();
-        input.CopyTo(output);
-        return output.ToArray();
+        var sw = new StringWriter();
+        Restore(new MemoryStream(data, writable: false), sw, key, maxDegreeOfParallelism);
+        return sw.ToString();
     }
 
-    /// <summary>Разбиение текста на блоки: блок закрывается на разделителе, когда достиг maxBlockSize.</summary>
-    public static List<string> SplitText(string text, char[] delimiters, int maxBlockSize)
+    /// <summary>Защищает файл (UTF-8, BOM распознаётся) потоково.</summary>
+    public static ProtectionStats ProtectFile(string inputPath, string outputPath, ProtectionKey key, ProtectionOptions? options = null)
     {
-        var blocks = new List<string>();
-        var current = new StringBuilder();
+        using var input = new StreamReader(inputPath, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return WriteAtomically(outputPath, s => Protect(input, s, key, options));
+    }
 
-        foreach (var ch in text)
+    /// <summary>
+    /// Восстанавливает файл потоково. Результат пишется во временный файл и переименовывается
+    /// только после проверки всего документа, поэтому при ошибке целостности частичного текста не остаётся.
+    /// </summary>
+    public static ProtectionStats RestoreFile(string inputPath, string outputPath, ProtectionKey key, int maxDegreeOfParallelism = -1)
+    {
+        using var input = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
+        return WriteAtomically(outputPath, s =>
         {
-            current.Append(ch);
-            if (Array.IndexOf(delimiters, ch) >= 0 && current.Length >= maxBlockSize)
+            using var writer = new StreamWriter(s, new UTF8Encoding(false), 1 << 16, leaveOpen: true);
+            return Restore(input, writer, key, maxDegreeOfParallelism);
+        });
+    }
+
+    private static ProtectionStats WriteAtomically(string path, Func<Stream, ProtectionStats> write)
+    {
+        var full = Path.GetFullPath(path);
+        var temp = Path.Combine(Path.GetDirectoryName(full)!, $".{Path.GetFileName(full)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            ProtectionStats stats;
+            using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 20))
+                stats = write(output);
+            File.Move(temp, full, overwrite: true);
+            return stats;
+        }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+    }
+
+    private static void WriteChunk(Stream output, ProtectionKey key, byte[] documentId, long index,
+        List<(bool IsPrivate, string Value)> items, ProtectionOptions options, ParallelOptions parallel)
+    {
+        int n = items.Count;
+        var codec = key.Codec;
+
+        // Тела закрытых фрагментов: заголовок, данные (сжатые, если выгодно), дополнение.
+        var bodies = new byte[n][];
+        For(n, parallel, i =>
+        {
+            bodies[i] = items[i].IsPrivate
+                ? BuildBody(items[i].Value, options.Padding, options.Compress)
+                : Array.Empty<byte>();
+        });
+
+        // Порядок в файле: position -> порядковый номер фрагмента в тексте.
+        var order = new int[n];
+        for (int i = 0; i < n; i++) order[i] = i;
+        RandomNumberGenerator.Shuffle(order.AsSpan());
+
+        var offsets = new long[n];
+        long offset = 0;
+        for (int p = 0; p < n; p++)
+        {
+            offsets[p] = offset;
+            offset += ProtectedFile.SequenceLength + bodies[order[p]].Length;
+        }
+
+        var nonce = RandomNumberGenerator.GetBytes(KeyedGamma.CounterLength);
+        var fragments = new ProtectedFragment[n];
+        For(n, parallel, p =>
+        {
+            int seq = order[p];
+            var body = bodies[seq];
+            var payload = new byte[ProtectedFile.SequenceLength + body.Length];
+            BinaryPrimitives.WriteUInt16LittleEndian(payload, (ushort)seq);
+            body.CopyTo(payload, ProtectedFile.SequenceLength);
+            CryptographicOperations.ZeroMemory(body);
+
+            key.ApplyGamma(nonce, payload, offsets[p]);
+            var hidden = codec.Hide(payload);
+            CryptographicOperations.ZeroMemory(payload);
+
+            var (isPrivate, value) = items[seq];
+            fragments[p] = new ProtectedFragment(isPrivate, isPrivate ? null : value, hidden);
+        });
+
+        using var mac = ProtectedFile.ChunkMac(key, documentId);
+        ProtectedFile.WriteChunk(output, index, nonce, fragments, compress: true, mac);
+        output.Write(mac.GetHashAndReset());
+    }
+
+    /// <summary>
+    /// Тело закрытого фрагмента: varint((длина данных &lt;&lt; 1) | сжато), при сжатии ещё
+    /// varint(исходная длина), затем данные и нули до кратной <paramref name="padding"/> длины.
+    /// </summary>
+    internal static byte[] BuildBody(string value, int padding, bool compress)
+    {
+        var raw = Encoding.UTF8.GetBytes(value);
+        byte[] data = raw;
+        bool compressed = false;
+        if (compress && raw.Length >= CompressThreshold)
+        {
+            var packed = new byte[BrotliEncoder.GetMaxCompressedLength(raw.Length)];
+            if (BrotliEncoder.TryCompress(raw, packed, out int written, quality: 9, window: 22) &&
+                written + VarIntLength((ulong)raw.Length) < raw.Length)
             {
-                blocks.Add(current.ToString());
-                current.Clear();
+                data = packed.AsSpan(0, written).ToArray();
+                compressed = true;
             }
         }
 
-        if (current.Length > 0)
-            blocks.Add(current.ToString());
+        var header = new MemoryStream();
+        ProtectedFile.WriteVarInt(header, ((ulong)data.Length << 1) | (compressed ? 1UL : 0UL));
+        if (compressed) ProtectedFile.WriteVarInt(header, (ulong)raw.Length);
 
-        return blocks;
+        int length = (int)header.Length + data.Length;
+        int padded = (length + padding - 1) / padding * padding;
+        var body = new byte[padded];
+        header.ToArray().CopyTo(body, 0);
+        data.CopyTo(body, (int)header.Length);
+        if (!ReferenceEquals(data, raw)) CryptographicOperations.ZeroMemory(raw);
+        CryptographicOperations.ZeroMemory(data);
+        return body;
     }
+
+    private static string ParseBody(ReadOnlySpan<byte> body)
+    {
+        int pos = 0;
+        int h = ProtectedFile.ReadVarInt(body, ref pos);
+        int length = h >> 1;
+        bool compressed = (h & 1) != 0;
+        int rawLength = compressed ? ProtectedFile.ReadVarInt(body, ref pos) : length;
+        if (length > body.Length - pos || rawLength > ProtectedFile.MaxBodyLength * 8)
+            throw ProtectedFile.Corrupted("неверное тело фрагмента");
+        var data = body.Slice(pos, length);
+        if (body[(pos + length)..].ContainsAnyExcept((byte)0))
+            throw ProtectedFile.Corrupted("неверное дополнение");
+        if (!compressed)
+            return Encoding.UTF8.GetString(data);
+
+        var raw = new byte[rawLength];
+        if (!BrotliDecoder.TryDecompress(data, raw, out int written) || written != rawLength)
+            throw ProtectedFile.Corrupted("неверные сжатые данные");
+        var text = Encoding.UTF8.GetString(raw);
+        CryptographicOperations.ZeroMemory(raw);
+        return text;
+    }
+
+    private static IEnumerable<RevealedFragment[]> RestoreChunks(Stream input, ProtectionKey key, int maxDegreeOfParallelism)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(key);
+        var parallel = new ParallelOptions { MaxDegreeOfParallelism = maxDegreeOfParallelism };
+        var reader = new ProtectedFileReader(input, key);
+        while (reader.ReadChunk() is { } chunk)
+            yield return OpenChunk(chunk, key, parallel);
+    }
+
+    /// <summary>Раскрывает уже проверенный по HMAC кусок.</summary>
+    private static RevealedFragment[] OpenChunk(ProtectedChunk chunk, ProtectionKey key, ParallelOptions parallel)
+    {
+        var fragments = chunk.Fragments;
+        int n = fragments.Count;
+        int hiddenByte = key.Codec.HiddenByteLength;
+
+        var offsets = new long[n];
+        long offset = 0;
+        for (int p = 0; p < n; p++)
+        {
+            offsets[p] = offset;
+            offset += fragments[p].Hidden.Length / hiddenByte;
+        }
+
+        var result = new RevealedFragment?[n];
+        For(n, parallel, p =>
+        {
+            var f = fragments[p];
+            byte[] payload;
+            try { payload = key.Codec.Disclose(f.Hidden); }
+            catch (InvalidOperationException ex)
+            {
+                // HMAC уже проверен, поэтому сюда можно попасть только с испорченным ключом.
+                throw new InvalidDataException("Не удалось раскрыть фрагмент: " + ex.Message, ex);
+            }
+            key.ApplyGamma(chunk.Nonce, payload, offsets[p]);
+
+            int seq = BinaryPrimitives.ReadUInt16LittleEndian(payload);
+            if (seq >= n)
+                throw ProtectedFile.Corrupted("неверный номер фрагмента");
+            string text = f.IsPrivate ? ParseBody(payload.AsSpan(ProtectedFile.SequenceLength)) : f.Text!;
+            CryptographicOperations.ZeroMemory(payload);
+
+            // Номера различны и меньше n — значит, это перестановка; повтор фрагмента даёт ошибку.
+            if (Interlocked.CompareExchange(ref result[seq], new RevealedFragment(chunk.Index, seq, f.IsPrivate, text), null) is not null)
+                throw ProtectedFile.Corrupted("фрагмент повторяется");
+        });
+        return result!;
+    }
+
+    /// <summary>Parallel.For, но с исходным исключением вместо AggregateException.</summary>
+    private static void For(int count, ParallelOptions options, Action<int> body)
+    {
+        try { Parallel.For(0, count, options, body); }
+        catch (AggregateException ex) when (ex.InnerExceptions.Count > 0)
+        {
+            ExceptionDispatchInfo.Throw(ex.InnerExceptions[0]);
+        }
+    }
+
+    private static int VarIntLength(ulong v)
+    {
+        int n = 1;
+        while (v >= 0x80) { v >>= 7; n++; }
+        return n;
+    }
+
+    /// <summary>Разбиение текста на блоки: блок закрывается на разделителе, когда достиг maxBlockSize.</summary>
+    public static List<string> SplitText(string text, char[] delimiters, int maxBlockSize) =>
+        TextBlockReader.Split(text, delimiters, maxBlockSize);
 }
