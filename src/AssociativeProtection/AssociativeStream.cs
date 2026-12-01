@@ -9,6 +9,7 @@ public sealed class AssociativeStream : Stream
     private readonly Stream _stream;
     private readonly AssociativeCodec _codec;
     private readonly bool _leaveOpen;
+    private const int BatchBytes = 1024;
     private readonly byte[] _chunk;
 
     public AssociativeStream(Stream stream, AssociativeCodec codec, bool leaveOpen = false)
@@ -16,7 +17,7 @@ public sealed class AssociativeStream : Stream
         _stream = stream ?? throw new ArgumentNullException(nameof(stream));
         _codec = codec ?? throw new ArgumentNullException(nameof(codec));
         _leaveOpen = leaveOpen;
-        _chunk = new byte[codec.HiddenByteLength];
+        _chunk = new byte[BatchBytes * codec.HiddenByteLength];
     }
 
     public override bool CanRead => _stream.CanRead;
@@ -39,17 +40,23 @@ public sealed class AssociativeStream : Stream
 
     public override int Read(Span<byte> buffer)
     {
-        for (int i = 0; i < buffer.Length; i++)
+        int done = 0;
+        while (done < buffer.Length)
         {
-            int read = _stream.ReadAtLeast(_chunk, _chunk.Length, throwOnEndOfStream: false);
-            if (read == 0)
-                return i;
-            if (read < _chunk.Length)
+            int want = Math.Min(buffer.Length - done, BatchBytes);
+            int read = _stream.ReadAtLeast(_chunk.AsSpan(0, want * _codec.HiddenByteLength),
+                want * _codec.HiddenByteLength, throwOnEndOfStream: false);
+            if (read % _codec.HiddenByteLength != 0)
                 throw new EndOfStreamException("Поток оборвался посреди контейнера.");
 
-            buffer[i] = _codec.DiscloseByte(_chunk);
+            int n = read / _codec.HiddenByteLength;
+            if (!_codec.TryDisclose(_chunk.AsSpan(0, read), buffer.Slice(done, n)))
+                throw new InvalidOperationException("Не удалось распознать скрытый байт: неверный контейнер или ключ.");
+            done += n;
+            if (n < want)
+                break; // конец потока
         }
-        return buffer.Length;
+        return done;
     }
 
     public override void Write(byte[] buffer, int offset, int count)
@@ -60,10 +67,13 @@ public sealed class AssociativeStream : Stream
 
     public override void Write(ReadOnlySpan<byte> buffer)
     {
-        foreach (var b in buffer)
+        while (!buffer.IsEmpty)
         {
-            _codec.HideByte(b, _chunk);
-            _stream.Write(_chunk, 0, _chunk.Length);
+            int n = Math.Min(buffer.Length, BatchBytes);
+            int hidden = n * _codec.HiddenByteLength;
+            _codec.Hide(buffer[..n], _chunk.AsSpan(0, hidden));
+            _stream.Write(_chunk, 0, hidden);
+            buffer = buffer[n..];
         }
     }
 

@@ -36,7 +36,16 @@ public sealed class ProtectionKey
 
         GammaKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, _secret, KeyedGamma.KeyLength, salt, Encoding.ASCII.GetBytes(GammaInfo));
         MacKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, _secret, 32, salt, Encoding.ASCII.GetBytes(MacInfo));
+        _aes = new ThreadLocal<Aes>(() =>
+        {
+            var aes = Aes.Create();
+            aes.Key = GammaKey;
+            return aes;
+        });
     }
+
+    // Свой экземпляр AES на поток: создание экземпляра дороже самой гаммы короткого фрагмента.
+    private readonly ThreadLocal<Aes> _aes;
 
     /// <summary>Ассоциативный кодек с загруженными масками.</summary>
     public AssociativeCodec Codec { get; }
@@ -59,7 +68,11 @@ public sealed class ProtectionKey
 
     /// <summary>Накладывает (или снимает) ключевую гамму.</summary>
     public void ApplyGamma(ReadOnlySpan<byte> initialCounter, Span<byte> data) =>
-        KeyedGamma.Apply(GammaKey, initialCounter, data);
+        ApplyGamma(initialCounter, data, 0);
+
+    /// <summary>Накладывает (или снимает) ключевую гамму, начиная с байта <paramref name="offset"/> потока гаммы.</summary>
+    public void ApplyGamma(ReadOnlySpan<byte> initialCounter, Span<byte> data, long offset) =>
+        KeyedGamma.Apply(_aes.Value!, initialCounter, data, offset);
 
     /// <summary>Создаёт HMAC-SHA256 на подключе целостности.</summary>
     public IncrementalHash CreateMac() => IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, MacKey);

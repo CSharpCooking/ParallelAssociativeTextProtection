@@ -15,6 +15,13 @@ namespace AssociativeProtection;
 /// и эта позиция добавляется в маски всех эталонов шага. Поэтому любые два эталона
 /// различаются хотя бы в одной общей позиции своих масок, и раскрытие однозначно.
 /// Hide/Disclose только читают состояние и безопасны для параллельного вызова.
+/// <para>
+/// Скрытие и раскрытие выполняются побайтно, без промежуточных BitVector: контейнеры
+/// заполняются случайными байтами одним вызовом CSPRNG, затем в каждом контейнере
+/// заменяются только байты, где у маски цифры есть единицы (обычно 3–6 байт из 33).
+/// Раскрытие сравнивает только биты маски. Результат совпадает с векторной формулой
+/// <c>container ^ ((container ^ etalon) &amp; mask)</c> (см. <see cref="HideEtalon"/>).
+/// </para>
 /// </remarks>
 public sealed class AssociativeCodec
 {
@@ -22,6 +29,10 @@ public sealed class AssociativeCodec
     private readonly int _etalonLength;
     private List<int>[] _maskUnitPositions;
     private BitVector[]? _key;
+    private MaskByte[][]? _maskBytes;
+
+    /// <summary>Байт контейнера, затронутый маской: индекс, биты маски и биты эталона под маской.</summary>
+    private readonly record struct MaskByte(int Index, byte Mask, byte Value);
 
     public AssociativeCodec() : this(HexEtalons.All) { }
 
@@ -133,9 +144,86 @@ public sealed class AssociativeCodec
         if (destination.Length < HiddenByteLength)
             throw new ArgumentException("Недостаточный размер буфера.", nameof(destination));
 
+        ReadOnlySpan<byte> one = stackalloc byte[] { value };
+        Hide(one, destination);
+    }
+
+    /// <summary>
+    /// Скрывает последовательность байтов: каждый байт занимает <see cref="HiddenByteLength"/>
+    /// байт результата (старший полубайт, затем младший).
+    /// </summary>
+    public void Hide(ReadOnlySpan<byte> data, Span<byte> destination)
+    {
+        var masks = MaskBytes;
         int len = ContainerByteLength;
-        HideEtalon((value >> 4) & 0x0F).ToByteArray().AsSpan(0, len).CopyTo(destination);
-        HideEtalon(value & 0x0F).ToByteArray().AsSpan(0, len).CopyTo(destination.Slice(len));
+        if (destination.Length < data.Length * HiddenByteLength)
+            throw new ArgumentException("Недостаточный размер буфера.", nameof(destination));
+
+        var output = destination[..(data.Length * HiddenByteLength)];
+        RandomNumberGenerator.Fill(output);
+        for (int i = 0; i < data.Length; i++)
+        {
+            var container = output.Slice(i * HiddenByteLength, HiddenByteLength);
+            Embed(masks[data[i] >> 4], container[..len]);
+            Embed(masks[data[i] & 0x0F], container[len..]);
+        }
+    }
+
+    public byte[] Hide(ReadOnlySpan<byte> data)
+    {
+        var result = new byte[data.Length * HiddenByteLength];
+        Hide(data, result);
+        return result;
+    }
+
+    /// <summary>Раскрывает последовательность контейнеров; false, если хотя бы один не распознан.</summary>
+    public bool TryDisclose(ReadOnlySpan<byte> hidden, Span<byte> destination)
+    {
+        var masks = MaskBytes;
+        int len = ContainerByteLength;
+        if (hidden.Length % HiddenByteLength != 0 || destination.Length < hidden.Length / HiddenByteLength)
+            return false;
+
+        for (int i = 0, n = hidden.Length / HiddenByteLength; i < n; i++)
+        {
+            var container = hidden.Slice(i * HiddenByteLength, HiddenByteLength);
+            int hi = Recognize(masks, container[..len]);
+            int lo = Recognize(masks, container[len..]);
+            if (hi < 0 || lo < 0)
+                return false;
+            destination[i] = (byte)((hi << 4) | lo);
+        }
+        return true;
+    }
+
+    public byte[] Disclose(ReadOnlySpan<byte> hidden)
+    {
+        if (hidden.Length % HiddenByteLength != 0)
+            throw new InvalidOperationException("Длина скрытых данных не кратна размеру пары контейнеров.");
+        var result = new byte[hidden.Length / HiddenByteLength];
+        return TryDisclose(hidden, result)
+            ? result
+            : throw new InvalidOperationException("Не удалось распознать скрытый байт: неверный контейнер или ключ.");
+    }
+
+    private static void Embed(MaskByte[] mask, Span<byte> container)
+    {
+        foreach (var m in mask)
+            container[m.Index] = (byte)((container[m.Index] & ~m.Mask) | m.Value);
+    }
+
+    private static int Recognize(MaskByte[][] masks, ReadOnlySpan<byte> container)
+    {
+        for (int i = 0; i < masks.Length; i++)
+        {
+            bool match = true;
+            foreach (var m in masks[i])
+            {
+                if ((container[m.Index] & m.Mask) != m.Value) { match = false; break; }
+            }
+            if (match) return i;
+        }
+        return -1;
     }
 
     public byte[] HideByte(byte value)
@@ -148,16 +236,12 @@ public sealed class AssociativeCodec
     public bool TryDiscloseByte(ReadOnlySpan<byte> hidden, out byte value)
     {
         value = 0;
-        int len = ContainerByteLength;
-        if (hidden.Length != len * 2)
+        if (hidden.Length != HiddenByteLength)
             return false;
-
-        int hi = DiscloseEtalon(new BitVector(hidden.Slice(0, len).ToArray(), _etalonLength));
-        int lo = DiscloseEtalon(new BitVector(hidden.Slice(len, len).ToArray(), _etalonLength));
-        if (hi < 0 || lo < 0)
+        Span<byte> one = stackalloc byte[1];
+        if (!TryDisclose(hidden, one))
             return false;
-
-        value = (byte)((hi << 4) | lo);
+        value = one[0];
         return true;
     }
 
@@ -167,6 +251,9 @@ public sealed class AssociativeCodec
             : throw new InvalidOperationException("Не удалось распознать скрытый байт: неверный контейнер или ключ.");
 
     private BitVector[] Key => _key ?? throw new InvalidOperationException("Ключ ещё не сгенерирован и не загружен.");
+
+    private MaskByte[][] MaskBytes =>
+        _maskBytes ?? throw new InvalidOperationException("Ключ ещё не сгенерирован и не загружен.");
 
     private void BuildMasks(List<int> indexes)
     {
@@ -210,6 +297,20 @@ public sealed class AssociativeCodec
     private void ApplyPositions()
     {
         _key = _maskUnitPositions.Select(p => CreateVector(_etalonLength, p)).ToArray();
+
+        // Побайтное представление в той же раскладке, что и BitVector.ToByteArray().
+        int len = ContainerByteLength;
+        _maskBytes = new MaskByte[_etalons.Length][];
+        for (int i = 0; i < _etalons.Length; i++)
+        {
+            var mask = _key[i].ToByteArray();
+            var etalon = _etalons[i].ToByteArray();
+            var list = new List<MaskByte>();
+            for (int k = 0; k < len; k++)
+                if (mask[k] != 0)
+                    list.Add(new MaskByte(k, mask[k], (byte)(etalon[k] & mask[k])));
+            _maskBytes[i] = list.ToArray();
+        }
     }
 
     private BitVector GenerateContainer()
