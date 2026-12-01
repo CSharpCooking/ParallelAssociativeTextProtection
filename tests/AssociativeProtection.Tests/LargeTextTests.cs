@@ -5,21 +5,21 @@ using Xunit;
 namespace AssociativeProtection.Tests;
 
 /// <summary>
-/// Верификация на большом тексте: О. Селянкин, «Когда труба зовёт» (≈340 тыс. символов).
+/// Верификация на большом тексте (≈340 тыс. символов), который строит
+/// <see cref="SyntheticText"/> из собственного словаря.
 /// Защищаются все слова, оканчивающиеся восклицательным знаком.
 /// </summary>
 public class LargeTextTests
 {
     private const string ExclamationWordRegex = @"\w+!";
-    private static readonly string BookPath =
-        Path.Combine(AppContext.BaseDirectory, "TestData", "Selyankin_Kogda-truba-zovet.txt");
 
     [Theory]
     [InlineData(7)]     // размер блока по умолчанию
     [InlineData(1000)]  // крупные блоки
-    public void Book_ExclamationWords_AreHiddenAndRestoredExactly(int blockSize)
+    public void LargeText_ExclamationWords_AreHiddenAndRestoredExactly(int blockSize)
     {
-        var text = File.ReadAllText(BookPath);
+        var text = SyntheticText.Generate();
+        Assert.True(text.Length >= 340_000);
         var expectedWords = Regex.Matches(text, ExclamationWordRegex).Select(m => m.Value).ToList();
         Assert.True(expectedWords.Count > 300, "В тексте должно быть много слов с «!».");
 
