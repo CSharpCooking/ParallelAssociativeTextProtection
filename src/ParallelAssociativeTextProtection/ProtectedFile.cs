@@ -12,7 +12,7 @@ namespace ParallelAssociativeTextProtection;
 /// его тело: заголовок, данные (возможно, сжатые) и дополнение. <see cref="Text"/> —
 /// открытый текст (у закрытого фрагмента null).
 /// </summary>
-public sealed record ProtectedFragment(bool IsPrivate, string? Text, byte[] Hidden);
+public sealed record ProtectedFragment(bool IsPrivate, string? Text, ReadOnlyMemory<byte> Hidden);
 
 /// <summary>Кусок документа: номер, начальное значение счётчика гаммы, фрагменты в случайном порядке, HMAC.</summary>
 public sealed record ProtectedChunk(long Index, byte[] Nonce, IReadOnlyList<ProtectedFragment> Fragments, byte[] Mac);
@@ -39,7 +39,9 @@ public sealed record ProtectedDocument(byte[] DocumentId, IReadOnlyList<Protecte
         ProtectedFile.WriteHeader(stream, DocumentId);
         foreach (var c in Chunks)
         {
-            ProtectedFile.WriteChunk(stream, c.Index, c.Nonce, c.Fragments, compress: true, hash: null);
+            var meta = ProtectedFile.BuildMeta(c.Fragments);
+            ProtectedFile.WriteChunk(stream, c.Index, c.Nonce, c.Fragments.Count, meta, ProtectedFile.Pack(meta),
+                c.Fragments.Select(f => f.Hidden), hash: null);
             stream.Write(c.Mac);
         }
         ProtectedFile.WriteEnd(stream, Chunks.Count);
@@ -88,6 +90,7 @@ public static class ProtectedFile
     private const byte EndTag = (byte)'E';
     internal const int MaxMetaLength = 64 << 20;
     internal const int MaxBodyLength = 1 << 20;
+    internal const long MaxChunkHiddenLength = int.MaxValue - 64;
 
     private static readonly byte[] Magic = "HXAP"u8.ToArray();
     private static readonly byte[] ChunkDomain = Encoding.ASCII.GetBytes(FormatName + " chunk");
@@ -100,27 +103,27 @@ public static class ProtectedFile
         s.Write(documentId);
     }
 
-    /// <summary>Пишет кусок без HMAC; если передан <paramref name="hash"/>, в него добавляется содержимое для HMAC.</summary>
-    internal static void WriteChunk(Stream s, long index, byte[] nonce, IReadOnlyList<ProtectedFragment> fragments,
-        bool compress, IncrementalHash? hash)
+    /// <summary>
+    /// Пишет кусок без HMAC; если передан <paramref name="hash"/>, в него добавляется содержимое для HMAC.
+    /// Скрытые данные передаются непрерывными участками (в порядке файла).
+    /// </summary>
+    internal static void WriteChunk(Stream s, long index, byte[] nonce, int count, byte[] meta, byte[]? packed,
+        IEnumerable<ReadOnlyMemory<byte>> hiddenRuns, IncrementalHash? hash)
     {
-        var meta = BuildMeta(fragments);
         s.WriteByte(ChunkTag);
         WriteVarInt(s, (ulong)index);
         s.Write(nonce);
-        WriteVarInt(s, (ulong)fragments.Count);
+        WriteVarInt(s, (ulong)count);
         WriteVarInt(s, (ulong)meta.Length);
-
-        byte[]? packed = compress ? Pack(meta) : null;
         WriteVarInt(s, (ulong)(packed?.Length ?? 0));
         s.Write(packed ?? meta);
 
-        hash?.AppendData(ChunkHeaderForMac(index, nonce, fragments.Count, meta.Length));
+        hash?.AppendData(ChunkHeaderForMac(index, nonce, count, meta.Length));
         hash?.AppendData(meta);
-        foreach (var f in fragments)
+        foreach (var run in hiddenRuns)
         {
-            s.Write(f.Hidden);
-            hash?.AppendData(f.Hidden);
+            s.Write(run.Span);
+            hash?.AppendData(run.Span);
         }
     }
 
@@ -160,33 +163,38 @@ public static class ProtectedFile
         return h;
     }
 
-    private static byte[] BuildMeta(IReadOnlyList<ProtectedFragment> fragments)
+    internal static byte[] BuildMeta(IReadOnlyList<ProtectedFragment> fragments) =>
+        BuildMeta(fragments.Select(f => (f.IsPrivate, f.Text,
+            f.IsPrivate ? f.Hidden.Length / AssociativeCodecLayout.HiddenByteLength - SequenceLength : 0)));
+
+    /// <summary>Сведения: varint((длина &lt;&lt; 1) | закрытый) и у открытого — UTF-8 текст.</summary>
+    internal static byte[] BuildMeta(IEnumerable<(bool IsPrivate, string? Text, int BodyLength)> fragments)
     {
         var ms = new MemoryStream();
-        foreach (var f in fragments)
+        foreach (var (isPrivate, text, bodyLength) in fragments)
         {
-            if (f.IsPrivate)
+            if (isPrivate)
             {
-                int bodyLength = f.Hidden.Length / AssociativeCodecLayout.HiddenByteLength - SequenceLength;
                 WriteVarInt(ms, ((ulong)bodyLength << 1) | 1);
             }
             else
             {
-                var text = Encoding.UTF8.GetBytes(f.Text ?? "");
-                WriteVarInt(ms, (ulong)text.Length << 1);
-                ms.Write(text);
+                var bytes = Encoding.UTF8.GetBytes(text ?? "");
+                WriteVarInt(ms, (ulong)bytes.Length << 1);
+                ms.Write(bytes);
             }
         }
         return ms.ToArray();
     }
 
-    private static byte[]? Pack(byte[] meta)
+    /// <summary>Сжатие сведений Brotli (качество 4); null — если не уменьшает.</summary>
+    internal static byte[]? Pack(byte[] meta)
     {
         if (meta.Length < 64) return null;
-        var ms = new MemoryStream();
-        using (var b = new BrotliStream(ms, CompressionLevel.Optimal, leaveOpen: true))
-            b.Write(meta);
-        return ms.Length < meta.Length ? ms.ToArray() : null;
+        var packed = new byte[BrotliEncoder.GetMaxCompressedLength(meta.Length)];
+        return BrotliEncoder.TryCompress(meta, packed, out int written, quality: 4, window: 22) && written < meta.Length
+            ? packed.AsSpan(0, written).ToArray()
+            : null;
     }
 
     internal static void WriteVarInt(Stream s, ulong v)
@@ -321,20 +329,21 @@ public sealed class ProtectedFileReader
         hash?.AppendData(meta);
 
         int hiddenByte = AssociativeCodecLayout.HiddenByteLength;
-        var fragments = new ProtectedFragment[(int)count];
+        var kinds = new (bool IsPrivate, string? Text, long Length)[(int)count];
+        long total = 0;
         int pos = 0;
-        for (int i = 0; i < fragments.Length; i++)
+        for (int i = 0; i < kinds.Length; i++)
         {
             int v = ProtectedFile.ReadVarInt(meta, ref pos);
             bool isPrivate = (v & 1) != 0;
             int length = v >> 1;
             string? text = null;
-            int hiddenLength = ProtectedFile.SequenceLength * hiddenByte;
+            long hiddenLength = (long)ProtectedFile.SequenceLength * hiddenByte;
             if (isPrivate)
             {
                 if (length > ProtectedFile.MaxBodyLength)
                     throw ProtectedFile.Corrupted("неверная длина фрагмента");
-                hiddenLength += length * hiddenByte;
+                hiddenLength += (long)length * hiddenByte;
             }
             else
             {
@@ -343,13 +352,25 @@ public sealed class ProtectedFileReader
                 text = Encoding.UTF8.GetString(meta, pos, length);
                 pos += length;
             }
-
-            var hidden = ReadExactly(hiddenLength);
-            hash?.AppendData(hidden);
-            fragments[i] = new ProtectedFragment(isPrivate, text, hidden);
+            kinds[i] = (isPrivate, text, hiddenLength);
+            total += hiddenLength;
         }
         if (pos != meta.Length)
             throw ProtectedFile.Corrupted("лишние сведения");
+        if (total > ProtectedFile.MaxChunkHiddenLength)
+            throw ProtectedFile.Corrupted("неверные размеры куска");
+
+        // Скрытые данные куска читаются и проверяются одним участком; фрагменты ссылаются на его части.
+        var hidden = ReadExactly((int)total);
+        hash?.AppendData(hidden);
+        var fragments = new ProtectedFragment[kinds.Length];
+        long at = 0;
+        for (int i = 0; i < kinds.Length; i++)
+        {
+            fragments[i] = new ProtectedFragment(kinds[i].IsPrivate, kinds[i].Text,
+                hidden.AsMemory((int)at, (int)kinds[i].Length));
+            at += kinds[i].Length;
+        }
 
         var mac = ReadExactly(ProtectedFile.MacLength);
         if (hash is not null)

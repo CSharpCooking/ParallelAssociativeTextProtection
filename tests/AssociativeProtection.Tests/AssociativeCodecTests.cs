@@ -171,6 +171,25 @@ public class AssociativeCodecTests
     }
 
     [Fact]
+    public void SecureShuffle_IsPermutation_AndRoughlyUniform()
+    {
+        var a = Enumerable.Range(0, 100_000).ToArray();
+        SecureShuffle.Shuffle(a.AsSpan());
+        Assert.Equal(Enumerable.Range(0, 100_000), a.OrderBy(x => x));
+        Assert.NotEqual(Enumerable.Range(0, 100_000), a);
+
+        // Позиция элемента 0 в массиве из 4 элементов распределена равномерно.
+        var counts = new int[4];
+        for (int t = 0; t < 40_000; t++)
+        {
+            var b = new[] { 0, 1, 2, 3 };
+            SecureShuffle.Shuffle(b.AsSpan());
+            counts[Array.IndexOf(b, 0)]++;
+        }
+        Assert.All(counts, c => Assert.InRange(c, 9_400, 10_600));
+    }
+
+    [Fact]
     public void KeyedGamma_Offset_IsSliceOfTheSameStream()
     {
         var k = RandomNumberGenerator.GetBytes(KeyedGamma.KeyLength);
@@ -245,7 +264,7 @@ public class AssociativeCodecTests
         var data = TextProtector.Protect(number, key, new ProtectionOptions { BlockSize = 1000, Compress = false });
         var fragment = Assert.Single(ProtectedDocument.FromBytes(data).Fragments, f => f.IsPrivate);
 
-        var underlying = key.Codec.Disclose(fragment.Hidden);
+        var underlying = key.Codec.Disclose(fragment.Hidden.Span);
         Assert.True(underlying.Length >= 2 + 1 + 64);
         Assert.False(underlying.AsSpan().IndexOf(Encoding.UTF8.GetBytes(number)) >= 0);
         Assert.True(underlying.Distinct().Count() > 16, "Гамма должна давать разные байты для одинаковых символов.");
@@ -259,6 +278,6 @@ public class AssociativeCodecTests
         var b = ProtectedDocument.FromBytes(TextProtector.Protect("12345", key));
         Assert.NotEqual(a.DocumentId, b.DocumentId);
         Assert.NotEqual(a.Chunks[0].Nonce, b.Chunks[0].Nonce);
-        Assert.NotEqual(a.Fragments.Single().Hidden, b.Fragments.Single().Hidden);
+        Assert.NotEqual(a.Fragments.Single().Hidden.ToArray(), b.Fragments.Single().Hidden.ToArray());
     }
 }
