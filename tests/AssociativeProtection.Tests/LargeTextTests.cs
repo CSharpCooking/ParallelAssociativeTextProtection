@@ -41,7 +41,10 @@ public class LargeTextTests
                 BatchChars = 50_000, // текст читается порциями
             };
             var stats = TextProtector.ProtectFile(textPath, dataPath, key, options);
-            var document = ProtectedDocument.Read(File.OpenRead(dataPath));
+            // Поток закрывается сразу: на Windows открытый файл не даёт удалить временную папку.
+            ProtectedDocument document;
+            using (var stream = File.OpenRead(dataPath))
+                document = ProtectedDocument.Read(stream);
             var fragments = document.Fragments.ToList();
 
             // 1. Защищено ровно столько фрагментов, сколько слов с «!» в тексте.
@@ -59,9 +62,11 @@ public class LargeTextTests
             Assert.Equal(text, File.ReadAllText(restoredPath));
 
             // 4. Раскрытые закрытые фрагменты — это в точности слова с «!» и в том же порядке.
-            using var input = File.OpenRead(dataPath);
-            var disclosed = TextProtector.RevealFragments(input, restoringKey).Where(f => f.IsPrivate).Select(f => f.Text);
-            Assert.Equal(expectedWords, disclosed);
+            using (var input = File.OpenRead(dataPath))
+            {
+                var disclosed = TextProtector.RevealFragments(input, restoringKey).Where(f => f.IsPrivate).Select(f => f.Text).ToList();
+                Assert.Equal(expectedWords, disclosed);
+            }
 
             // 5. Последовательная обработка даёт тот же результат.
             Assert.Equal(text, TextProtector.Restore(File.ReadAllBytes(dataPath), restoringKey, maxDegreeOfParallelism: 1));
