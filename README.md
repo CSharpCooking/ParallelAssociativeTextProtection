@@ -1,5 +1,7 @@
 # ParallelAssociativeTextProtection — шестнадцатеричная версия
 
+[![build](https://github.com/CSharpCooking/ParallelAssociativeTextProtection/actions/workflows/build.yml/badge.svg)](https://github.com/CSharpCooking/ParallelAssociativeTextProtection/actions/workflows/build.yml)
+
 Параллельный модуль выборочной ассоциативной защиты текстовых данных.
 Фрагменты текста, совпавшие с регулярным выражением, скрываются ассоциативной
 защитой на **шестнадцатеричных кодовых представлениях**, остальной текст
