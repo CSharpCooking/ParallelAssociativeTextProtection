@@ -13,6 +13,10 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{279CC6F7
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AssociativeProtection.Tests", "tests\AssociativeProtection.Tests\AssociativeProtection.Tests.csproj", "{076292DF-1360-4B91-8E39-761349A97001}"
 EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "benchmarks", "benchmarks", "{F1710A2D-56C8-4F56-83A8-B0AE6DAC1ECB}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AssociativeProtection.Benchmarks", "benchmarks\AssociativeProtection.Benchmarks\AssociativeProtection.Benchmarks.csproj", "{7B5C9292-4AB3-4EDE-AA02-D95FC93FADB7}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -34,10 +38,15 @@ Global
 		{076292DF-1360-4B91-8E39-761349A97001}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{076292DF-1360-4B91-8E39-761349A97001}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{076292DF-1360-4B91-8E39-761349A97001}.Release|Any CPU.Build.0 = Release|Any CPU
+		{7B5C9292-4AB3-4EDE-AA02-D95FC93FADB7}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{7B5C9292-4AB3-4EDE-AA02-D95FC93FADB7}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{7B5C9292-4AB3-4EDE-AA02-D95FC93FADB7}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{7B5C9292-4AB3-4EDE-AA02-D95FC93FADB7}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
 		{4D62D19C-C0AF-499D-AC4E-55CF53DEEC0E} = {FA649E9A-C5AC-445E-A224-11802E171448}
 		{DFCB9EE9-4C62-4C8D-B682-1C037B6C4239} = {FA649E9A-C5AC-445E-A224-11802E171448}
 		{076292DF-1360-4B91-8E39-761349A97001} = {279CC6F7-8ACC-46F6-8399-C90B09E08388}
+		{7B5C9292-4AB3-4EDE-AA02-D95FC93FADB7} = {F1710A2D-56C8-4F56-83A8-B0AE6DAC1ECB}
 	EndGlobalSection
 EndGlobal
