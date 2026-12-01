@@ -13,7 +13,8 @@ try
     return args.Length == 0 ? Demo() : Run(args);
 }
 catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException or InvalidOperationException
-                               or FormatException or UnauthorizedAccessException or System.Text.Json.JsonException)
+                               or FormatException or UnauthorizedAccessException
+                               or System.Security.Cryptography.CryptographicException or System.Text.Json.JsonException)
 {
     Console.Error.WriteLine($"Ошибка: {ex.Message}");
     return 1;
@@ -30,29 +31,29 @@ int Run(string[] a)
     {
         case "keygen":
         {
-            var codec = new AssociativeCodec();
-            codec.CreateKey();
+            var key = ProtectionKey.Create();
             var path = Opt("key");
-            ProtectionKeyFile.FromCodec(codec).Save(path);
+            ProtectionKeyFile.FromKey(key).Save(path);
             Console.WriteLine($"Ключ сохранён: {path}");
             return 0;
         }
         case "protect":
         {
-            var codec = ProtectionKeyFile.LoadCodec(Opt("key"));
+            var key = ProtectionKeyFile.LoadKey(Opt("key"));
             var text = File.ReadAllText(Opt("in"));
             var sw = Stopwatch.StartNew();
-            var fragments = TextProtector.Protect(text, Opt("regex", DefaultRegex),
-                int.Parse(Opt("block-size", DefaultBlockSize.ToString())), codec);
-            TextProtector.Save(fragments, Opt("out"));
+            var document = TextProtector.Protect(text, Opt("regex", DefaultRegex),
+                int.Parse(Opt("block-size", DefaultBlockSize.ToString())), key);
+            var fragments = document.Fragments;
+            TextProtector.Save(document, Opt("out"));
             Console.WriteLine($"Фрагментов: {fragments.Count}, защищено: {fragments.Count(f => f.IsPrivateText)}, " +
                               $"время: {sw.ElapsedMilliseconds} мс. Результат: {Opt("out")}");
             return 0;
         }
         case "restore":
         {
-            var codec = ProtectionKeyFile.LoadCodec(Opt("key"));
-            var text = TextProtector.Restore(TextProtector.Load(Opt("in")), codec);
+            var key = ProtectionKeyFile.LoadKey(Opt("key"));
+            var text = TextProtector.Restore(TextProtector.Load(Opt("in")), key);
             if (opts.TryGetValue("out", out var outPath)) File.WriteAllText(outPath, text);
             else Console.Write(text);
             return 0;
@@ -74,20 +75,21 @@ int Demo()
     const string keyPath = "protection-key.json";
     const string protectedPath = "PrivateText.json";
 
-    var codec = new AssociativeCodec();
-    codec.CreateKey();
-    ProtectionKeyFile.FromCodec(codec).Save(keyPath);
+    var key = ProtectionKey.Create();
+    ProtectionKeyFile.FromKey(key).Save(keyPath);
 
-    var fragments = TextProtector.Protect(sourceText, DefaultRegex, DefaultBlockSize, codec);
-    TextProtector.Save(fragments, protectedPath);
+    var document = TextProtector.Protect(sourceText, DefaultRegex, DefaultBlockSize, key);
+    TextProtector.Save(document, protectedPath);
 
     // Восстановление с ключом, заново прочитанным из файла, — как в отдельном запуске.
-    var restored = TextProtector.Restore(TextProtector.Load(protectedPath), ProtectionKeyFile.LoadCodec(keyPath));
+    // Перед раскрытием проверяется HMAC каждого фрагмента и документа.
+    var restored = TextProtector.Restore(TextProtector.Load(protectedPath), ProtectionKeyFile.LoadKey(keyPath));
 
     Console.WriteLine(restored);
     Console.WriteLine();
     Console.WriteLine($"Ключ: {keyPath}; защищённый текст: {protectedPath}");
-    Console.WriteLine($"Контейнер на 1 байт: {codec.HiddenByteLength} байт (2 × {codec.EtalonLength} бит)");
+    Console.WriteLine($"Контейнер на 1 байт: {key.Codec.HiddenByteLength} байт (2 × {key.Codec.EtalonLength} бит); " +
+                      "гамма AES-256-CTR, целостность HMAC-SHA256");
     Console.WriteLine(restored == sourceText ? "Проверка: текст восстановлен без изменений." : "Проверка: ОШИБКА, текст отличается!");
     return restored == sourceText ? 0 : 3;
 }

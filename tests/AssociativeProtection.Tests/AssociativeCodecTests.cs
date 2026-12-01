@@ -1,17 +1,14 @@
 using ParallelAssociativeTextProtection;
 using AssociativeProtection;
+using System.Security.Cryptography;
+using System.Text;
 using Xunit;
 
 namespace AssociativeProtection.Tests;
 
 public class AssociativeCodecTests
 {
-    private static AssociativeCodec NewCodec()
-    {
-        var s = new AssociativeCodec();
-        s.CreateKey();
-        return s;
-    }
+    private static AssociativeCodec NewCodec() => ProtectionKey.Create().Codec;
 
     [Fact]
     public void Etalons_AreSixteenDistinct_OfExpectedLength()
@@ -48,14 +45,15 @@ public class AssociativeCodecTests
     [Fact]
     public void Key_SaveLoad_DisclosesInAnotherInstance()
     {
-        var a = NewCodec();
+        var a = ProtectionKey.Create();
         var path = Path.GetTempFileName();
         try
         {
-            ProtectionKeyFile.FromCodec(a).Save(path);
-            var b = ProtectionKeyFile.LoadCodec(path);
+            ProtectionKeyFile.FromKey(a).Save(path);
+            var b = ProtectionKeyFile.LoadKey(path);
+            Assert.Equal(a.Secret.ToArray(), b.Secret.ToArray());
             for (int v = 0; v < 256; v++)
-                Assert.Equal((byte)v, b.DiscloseByte(a.HideByte((byte)v)));
+                Assert.Equal((byte)v, b.Codec.DiscloseByte(a.Codec.HideByte((byte)v)));
         }
         finally { File.Delete(path); }
     }
@@ -63,9 +61,58 @@ public class AssociativeCodecTests
     [Fact]
     public void Key_ForOtherEtalons_IsRejected()
     {
-        var key = ProtectionKeyFile.FromCodec(NewCodec());
+        var key = ProtectionKeyFile.FromKey(ProtectionKey.Create());
         key.EtalonsSha256 = new string('0', 64);
-        Assert.Throws<InvalidDataException>(() => key.ApplyTo(new AssociativeCodec()));
+        Assert.Throws<InvalidDataException>(() => key.ToKey());
+    }
+
+    [Fact]
+    public void Key_Version1_IsRejectedWithClearMessage()
+    {
+        var key = ProtectionKeyFile.FromKey(ProtectionKey.Create());
+        key.Version = 1;
+        key.Secret = "";
+        var ex = Assert.Throws<InvalidDataException>(() => key.ToKey());
+        Assert.Contains("версии 1", ex.Message);
+    }
+
+    [Fact]
+    public void KeyedGamma_IsDeterministic_AndDependsOnCounter()
+    {
+        var k = RandomNumberGenerator.GetBytes(KeyedGamma.KeyLength);
+        var iv1 = RandomNumberGenerator.GetBytes(KeyedGamma.CounterLength);
+        var iv2 = RandomNumberGenerator.GetBytes(KeyedGamma.CounterLength);
+        var data = Encoding.UTF8.GetBytes("Сумма 12345 руб., счёт 40817810099910004312.");
+
+        var a = data.ToArray(); KeyedGamma.Apply(k, iv1, a);
+        var b = data.ToArray(); KeyedGamma.Apply(k, iv1, b);
+        var c = data.ToArray(); KeyedGamma.Apply(k, iv2, c);
+        Assert.Equal(a, b);
+        Assert.NotEqual(a, c);
+        Assert.NotEqual(data, a);
+
+        KeyedGamma.Apply(k, iv1, a);
+        Assert.Equal(data, a);
+    }
+
+    [Fact]
+    public void KeyedGamma_MatchesAesCtrDefinition_AcrossCounterCarry()
+    {
+        // Начальное значение счётчика с переносом через младшие байты.
+        var k = RandomNumberGenerator.GetBytes(KeyedGamma.KeyLength);
+        var iv = new byte[16];
+        iv[0] = 0x11;
+        for (int i = 12; i < 16; i++) iv[i] = 0xFF;
+        var gamma = new byte[48];
+        KeyedGamma.Apply(k, iv, gamma);
+
+        using var aes = Aes.Create();
+        aes.Key = k;
+        var c1 = (byte[])iv.Clone();
+        var c2 = new byte[16]; c2[0] = 0x11; c2[11] = 0x01;
+        var c3 = (byte[])c2.Clone(); c3[15] = 0x01;
+        var expected = aes.EncryptEcb(c1.Concat(c2).Concat(c3).ToArray(), PaddingMode.None);
+        Assert.Equal(expected, gamma);
     }
 
     [Fact]
@@ -102,28 +149,36 @@ public class AssociativeCodecTests
     public void ProtectRestore_RoundTrip_ThroughJsonAndSavedKey(string regex, int blockSize)
     {
         const string text = "Гарри Каспаров (род. 13 апреля 1963, Баку, СССР) — 13-й чемпион мира.\r\nТел: +7 999 123-45-67 😀";
-        var a = NewCodec();
+        var a = ProtectionKey.Create();
         var dir = Directory.CreateTempSubdirectory().FullName;
         try
         {
             var keyPath = Path.Combine(dir, "key.json");
             var dataPath = Path.Combine(dir, "data.json");
-            ProtectionKeyFile.FromCodec(a).Save(keyPath);
+            ProtectionKeyFile.FromKey(a).Save(keyPath);
 
-            var fragments = TextProtector.Protect(text, regex, blockSize, a);
-            TextProtector.Save(fragments, dataPath);
+            var document = TextProtector.Protect(text, regex, blockSize, a);
+            TextProtector.Save(document, dataPath);
 
-            var restored = TextProtector.Restore(TextProtector.Load(dataPath), ProtectionKeyFile.LoadCodec(keyPath));
+            var restored = TextProtector.Restore(TextProtector.Load(dataPath), ProtectionKeyFile.LoadKey(keyPath));
             Assert.Equal(text, restored);
         }
         finally { Directory.Delete(dir, true); }
     }
 
     [Fact]
+    public void ProtectRestore_EmptyText()
+    {
+        var key = ProtectionKey.Create();
+        var document = TextProtector.Protect("", @"\d+", 7, key);
+        Assert.Empty(document.Fragments);
+        Assert.Equal("", TextProtector.Restore(document, key));
+    }
+
+    [Fact]
     public void Protect_HidesMatchesAndKeepsTheRestOpen()
     {
-        var s = NewCodec();
-        var fragments = TextProtector.Protect("Код 4815 и 162342 тут", @"\d+", 7, s);
+        var fragments = TextProtector.Protect("Код 4815 и 162342 тут", @"\d+", 7, ProtectionKey.Create()).Fragments;
 
         Assert.Equal(2, fragments.Count(f => f.IsPrivateText));
         Assert.DoesNotContain(fragments, f => f.Text.Contains("4815") || f.Text.Contains("162342"));
@@ -131,15 +186,32 @@ public class AssociativeCodecTests
     }
 
     [Fact]
-    public void Restore_WithOtherKey_DoesNotRevealText()
+    public void Gamma_HidesPlaintextEvenFromMasksAlone()
     {
-        const string text = "Сумма 12345 руб., счёт 40817810099910004312.";
-        var fragments = TextProtector.Protect(text, @"\d+", 7, NewCodec());
-        string? restored = null;
-        try { restored = TextProtector.Restore(fragments, NewCodec()); }
-        catch (Exception) { /* чужой ключ может и не распознать контейнер */ }
-        Assert.NotEqual(text, restored);
-        if (restored is not null)
-            Assert.DoesNotContain("40817810099910004312", restored);
+        // Одних масок (без секрета) недостаточно: под ассоциативным слоем лежит гамма,
+        // и одинаковые цифры дают разные полубайты.
+        var key = ProtectionKey.Create();
+        var number = new string('7', 64);
+        var fragment = Assert.Single(TextProtector.Protect(number, @"\d+", 1000, key).Fragments, f => f.IsPrivateText);
+
+        var underlying = new MemoryStream();
+        using (var r = new AssociativeStream(new MemoryStream(Convert.FromBase64String(fragment.Text)), key.Codec))
+            r.CopyTo(underlying);
+
+        var bytes = underlying.ToArray();
+        Assert.Equal(64, bytes.Length);
+        Assert.NotEqual(Encoding.UTF8.GetBytes(number), bytes);
+        Assert.True(bytes.Distinct().Count() > 16, "Гамма должна давать разные байты для одинаковых символов.");
+    }
+
+    [Fact]
+    public void Protect_SameText_GivesDifferentOutputEachTime()
+    {
+        var key = ProtectionKey.Create();
+        var a = TextProtector.Protect("12345", @"\d+", 7, key);
+        var b = TextProtector.Protect("12345", @"\d+", 7, key);
+        Assert.NotEqual(a.DocumentId, b.DocumentId);
+        Assert.NotEqual(a.Fragments[0].Nonce, b.Fragments[0].Nonce);
+        Assert.NotEqual(a.Fragments[0].Text, b.Fragments[0].Text);
     }
 }
