@@ -1,43 +1,61 @@
+using System.Security.Cryptography;
+using System.Text;
 using ParallelAssociativeTextProtection;
 using Xunit;
 
 namespace AssociativeProtection.Tests;
 
 /// <summary>
-/// Контроль целостности (HMAC-SHA256): любое изменение защищённого документа
-/// и неверный ключ дают <see cref="ProtectionIntegrityException"/>, а не мусор.
+/// Контроль целостности (HMAC-SHA256 кусков и конца файла): любое изменение защищённого
+/// файла и неверный ключ дают ошибку, а не искажённый текст.
 /// </summary>
 public class IntegrityTests
 {
-    private const string Text = "Сумма 12345 руб., счёт 40817810099910004312, договор 77 от 01.12.2026.";
-    private const string Regex = @"\d+";
+    private const string Text = "Сумма 12345 руб., счёт 40817810099910004312, договор 77 от 01.12.2026. " +
+                                "Аванс 500 руб. до 15 декабря, остаток 11845 руб. до 31 декабря.";
 
-    private static (ProtectionKey Key, ProtectedDocument Document) Protect()
+    // Маленькие куски, чтобы в документе их было несколько.
+    private static readonly ProtectionOptions Options = new() { Regex = @"\d+", BlockSize = 7, ChunkFragments = 8 };
+
+    private static (ProtectionKey Key, ProtectedDocument Document) Protect(string text = Text)
     {
         var key = ProtectionKey.Create();
-        return (key, TextProtector.Protect(Text, Regex, 7, key));
+        return (key, ProtectedDocument.FromBytes(TextProtector.Protect(text, key, Options)));
     }
 
-    private static ProtectedDocument Copy(ProtectedDocument d) => d with { Fragments = d.Fragments.ToList() };
-
-    private static int IndexOf(ProtectedDocument d, bool isPrivate, int skip = 0) =>
-        d.Fragments.Select((f, i) => (f, i)).Where(x => x.f.IsPrivateText == isPrivate).Skip(skip).First().i;
-
-    /// <summary>Меняет один символ Base64 в середине строки (результат остаётся корректным Base64).</summary>
-    private static string FlipBase64(string s)
-    {
-        int i = s.Length / 2;
-        return s[..i] + (s[i] == 'A' ? 'B' : 'A') + s[(i + 1)..];
-    }
+    private static void AssertRejected(byte[] data, ProtectionKey key) =>
+        Assert.ThrowsAny<CryptographicException>(() => TextProtector.Restore(data, key));
 
     private static void AssertRejected(ProtectedDocument document, ProtectionKey key) =>
-        Assert.Throws<ProtectionIntegrityException>(() => TextProtector.Restore(document, key));
+        AssertRejected(document.ToBytes(), key);
+
+    private static ProtectedDocument ReplaceChunk(ProtectedDocument d, int index, Func<ProtectedChunk, ProtectedChunk> change)
+    {
+        var chunks = d.Chunks.ToList();
+        chunks[index] = change(chunks[index]);
+        return d with { Chunks = chunks };
+    }
+
+    private static ProtectedDocument ReplaceFragment(ProtectedDocument d, Func<ProtectedFragment, bool> where,
+        Func<ProtectedFragment, ProtectedFragment> change)
+    {
+        for (int c = 0; c < d.Chunks.Count; c++)
+        {
+            var list = d.Chunks[c].Fragments.ToList();
+            int i = list.FindIndex(f => where(f));
+            if (i < 0) continue;
+            list[i] = change(list[i]);
+            return ReplaceChunk(d, c, ch => ch with { Fragments = list });
+        }
+        throw new InvalidOperationException("Фрагмент не найден.");
+    }
 
     [Fact]
-    public void Untouched_Document_Restores()
+    public void Untouched_Document_Restores_AfterRewrite()
     {
         var (key, document) = Protect();
-        Assert.Equal(Text, TextProtector.Restore(Copy(document), key));
+        Assert.True(document.Chunks.Count >= 3);
+        Assert.Equal(Text, TextProtector.Restore(document.ToBytes(), key));
     }
 
     [Fact]
@@ -48,16 +66,22 @@ public class IntegrityTests
     }
 
     [Fact]
-    public void WrongSecret_WithSameMasks_IsDetected()
+    public void WrongKey_IsDetected_EvenForEmptyText()
     {
-        var (key, document) = Protect();
-        var file = ProtectionKeyFile.FromKey(key);
-        file.Secret = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
-        AssertRejected(document, file.ToKey());
+        var (_, document) = Protect("");
+        AssertRejected(document, ProtectionKey.Create());
     }
 
     [Fact]
-    public void WrongMasks_WithSameSecret_IsDetected()
+    public void KeyWithOtherSecret_IsDetected()
+    {
+        var (key, document) = Protect();
+        var other = new ProtectionKey(key.Codec, RandomNumberGenerator.GetBytes(ProtectionKey.SecretLength));
+        AssertRejected(document, other);
+    }
+
+    [Fact]
+    public void KeyWithOtherMasks_IsDetected()
     {
         var (key, document) = Protect();
         var other = new ProtectionKey(ProtectionKey.Create().Codec, key.Secret);
@@ -65,174 +89,178 @@ public class IntegrityTests
     }
 
     [Fact]
-    public void WrongKey_FromFile_GivesClearErrorMessage()
-    {
-        var (_, document) = Protect();
-        var ex = Assert.Throws<ProtectionIntegrityException>(() => TextProtector.Restore(document, ProtectionKey.Create()));
-        Assert.Contains("целостности", ex.Message);
-    }
-
-    [Fact]
-    public void ChangedPrivateText_IsDetected()
-    {
-        var (key, document) = Protect();
-        var d = Copy(document);
-        int i = IndexOf(d, true);
-        d.Fragments[i] = d.Fragments[i] with { Text = FlipBase64(d.Fragments[i].Text) };
-        AssertRejected(d, key);
-    }
-
-    [Fact]
     public void ChangedOpenText_IsDetected()
     {
         var (key, document) = Protect();
-        var d = Copy(document);
-        int i = IndexOf(d, false);
-        d.Fragments[i] = d.Fragments[i] with { Text = d.Fragments[i].Text + "!" };
-        AssertRejected(d, key);
+        AssertRejected(ReplaceFragment(document, f => f.Text?.Contains("руб") == true,
+            f => f with { Text = f.Text!.Replace("руб", "USD") }), key);
     }
 
     [Fact]
-    public void ChangedId_IsDetected()
+    public void ChangedPrivateFlag_IsDetected()
     {
         var (key, document) = Protect();
-        var d = Copy(document);
-        d.Fragments[0] = d.Fragments[0] with { Id = FlipBase64(d.Fragments[0].Id) };
-        AssertRejected(d, key);
+        AssertRejected(ReplaceFragment(document, f => !f.IsPrivate, f => f with { IsPrivate = true, Text = null }), key);
     }
 
     [Fact]
-    public void ChangedNonce_IsDetected()
+    public void ChangedHiddenData_IsDetected()
     {
         var (key, document) = Protect();
-        var d = Copy(document);
-        d.Fragments[0] = d.Fragments[0] with { Nonce = FlipBase64(d.Fragments[0].Nonce) };
-        AssertRejected(d, key);
+        AssertRejected(ReplaceFragment(document, f => f.IsPrivate, f =>
+        {
+            var h = f.Hidden.ToArray();
+            h[h.Length / 2] ^= 1;
+            return f with { Hidden = h };
+        }), key);
     }
 
     [Fact]
-    public void FlippedPrivateFlag_IsDetected()
+    public void SwappedHiddenData_BetweenFragments_IsDetected()
     {
         var (key, document) = Protect();
-        var d = Copy(document);
-        int i = IndexOf(d, true);
-        d.Fragments[i] = d.Fragments[i] with { IsPrivateText = false };
-        AssertRejected(d, key);
+        var c = document.Chunks.First(ch => ch.Fragments.Count >= 2);
+        var list = c.Fragments.ToList();
+        (list[0], list[1]) = (list[0] with { Hidden = list[1].Hidden }, list[1] with { Hidden = list[0].Hidden });
+        AssertRejected(ReplaceChunk(document, (int)c.Index, ch => ch with { Fragments = list }), key);
     }
 
     [Fact]
-    public void SwappedTexts_BetweenFragments_AreDetected()
+    public void ReorderedFragments_InsideChunk_AreDetected()
     {
+        // Порядок фрагментов в куске случайный (позиции скрыты в номерах), но он входит
+        // в HMAC куска, а гамма привязана к позиции, поэтому перестановка обнаруживается.
         var (key, document) = Protect();
-        var d = Copy(document);
-        int a = IndexOf(d, true), b = IndexOf(d, true, 1);
-        var (ta, tb) = (d.Fragments[a].Text, d.Fragments[b].Text);
-        d.Fragments[a] = d.Fragments[a] with { Text = tb };
-        d.Fragments[b] = d.Fragments[b] with { Text = ta };
-        AssertRejected(d, key);
-    }
-
-    [Fact]
-    public void SwappedIds_BetweenFragments_AreDetected()
-    {
-        var (key, document) = Protect();
-        var d = Copy(document);
-        var (ia, ib) = (d.Fragments[0].Id, d.Fragments[1].Id);
-        d.Fragments[0] = d.Fragments[0] with { Id = ib };
-        d.Fragments[1] = d.Fragments[1] with { Id = ia };
-        AssertRejected(d, key);
-    }
-
-    [Fact]
-    public void ReorderedFragments_AreAccepted()
-    {
-        // Порядок фрагментов в файле случайный и не защищается: позиции скрыты в Id.
-        var (key, document) = Protect();
-        var d = Copy(document);
-        d.Fragments.Reverse();
-        Assert.Equal(Text, TextProtector.Restore(d, key));
+        var c = document.Chunks.First(ch => ch.Fragments.Count >= 2);
+        var list = c.Fragments.Reverse().ToList();
+        AssertRejected(ReplaceChunk(document, (int)c.Index, ch => ch with { Fragments = list }), key);
     }
 
     [Fact]
     public void RemovedFragment_IsDetected()
     {
         var (key, document) = Protect();
-        var d = Copy(document);
-        d.Fragments.RemoveAt(IndexOf(d, true));
-        AssertRejected(d, key);
+        AssertRejected(ReplaceChunk(document, 0, ch => ch with { Fragments = ch.Fragments.Skip(1).ToList() }), key);
     }
 
     [Fact]
-    public void DuplicatedFragment_InPlaceOfAnother_IsDetected()
+    public void DuplicatedFragment_IsDetected()
     {
         var (key, document) = Protect();
-        var d = Copy(document);
-        d.Fragments[1] = d.Fragments[0];
-        AssertRejected(d, key);
+        AssertRejected(ReplaceChunk(document, 0, ch => ch with
+        {
+            Fragments = ch.Fragments.Take(ch.Fragments.Count - 1).Append(ch.Fragments[0]).ToList(),
+        }), key);
     }
 
     [Fact]
-    public void FragmentFromAnotherDocument_IsDetected()
+    public void RemovedChunk_IsDetected()
     {
-        var key = ProtectionKey.Create();
-        var a = TextProtector.Protect(Text, Regex, 7, key);
-        var b = TextProtector.Protect(Text, Regex, 7, key);
-        var d = Copy(a);
-        d.Fragments[0] = b.Fragments[0];
-        AssertRejected(d, key);
+        var (key, document) = Protect();
+        AssertRejected(document with { Chunks = document.Chunks.Where((_, i) => i != 1).ToList() }, key);
+        AssertRejected(document with { Chunks = document.Chunks.Take(document.Chunks.Count - 1).ToList() }, key);
+    }
+
+    [Fact]
+    public void SwappedChunks_AreDetected()
+    {
+        var (key, document) = Protect();
+        var chunks = document.Chunks.ToList();
+        (chunks[0], chunks[1]) = (chunks[1], chunks[0]);
+        AssertRejected(document with { Chunks = chunks }, key);
+    }
+
+    [Fact]
+    public void DuplicatedChunk_IsDetected()
+    {
+        var (key, document) = Protect();
+        var chunks = document.Chunks.ToList();
+        chunks[1] = chunks[0];
+        AssertRejected(document with { Chunks = chunks }, key);
+    }
+
+    [Fact]
+    public void ChunkFromOtherDocument_IsDetected()
+    {
+        var (key, a) = Protect();
+        var b = ProtectedDocument.FromBytes(TextProtector.Protect(Text, key, Options));
+        AssertRejected(ReplaceChunk(a, 0, _ => b.Chunks[0]), key);
     }
 
     [Fact]
     public void ChangedDocumentId_IsDetected()
     {
         var (key, document) = Protect();
-        AssertRejected(Copy(document) with { DocumentId = FlipBase64(document.DocumentId) }, key);
+        var id = document.DocumentId.ToArray();
+        id[3] ^= 0x10;
+        AssertRejected(document with { DocumentId = id }, key);
     }
 
     [Fact]
     public void EmptiedDocument_IsDetected()
     {
         var (key, document) = Protect();
-        AssertRejected(document with { Fragments = new List<ProtectedFragment>() }, key);
+        AssertRejected(document with { Chunks = new List<ProtectedChunk>() }, key);
     }
 
     [Fact]
-    public void NotBase64_IsDetected()
+    public void TruncatedFile_IsDetected()
     {
         var (key, document) = Protect();
-        var d = Copy(document);
-        int i = IndexOf(d, true);
-        d.Fragments[i] = d.Fragments[i] with { Text = "@@@" };
-        AssertRejected(d, key);
+        var bytes = document.ToBytes();
+        foreach (int cut in new[] { 1, 10, 33, bytes.Length / 2, bytes.Length - 40 })
+            Assert.ThrowsAny<Exception>(() => TextProtector.Restore(bytes[..^cut], key));
+        AssertRejected(bytes[..^1], key);
+        AssertRejected(bytes[..^33], key); // отрезан конец целиком
     }
 
     [Fact]
-    public void TamperedFile_OnDisk_IsDetected()
+    public void AppendedData_IsDetected()
     {
         var (key, document) = Protect();
-        var path = Path.GetTempFileName();
-        try
+        AssertRejected(document.ToBytes().Append((byte)0).ToArray(), key);
+    }
+
+    [Fact]
+    public void AnyFlippedByte_IsDetected()
+    {
+        var key = ProtectionKey.Create();
+        var bytes = TextProtector.Protect("Код 4815, сумма 162342 руб.", key, Options with { ChunkFragments = 3 });
+        for (int i = 0; i < bytes.Length; i += 7)
         {
-            TextProtector.Save(document, path);
-            var json = File.ReadAllText(path);
-            // Подменяем открытый фрагмент прямо в JSON.
-            var open = document.Fragments.First(f => !f.IsPrivateText && f.Text.Contains("руб"));
-            File.WriteAllText(path, json.Replace(open.Text, open.Text.Replace("руб", "USD")));
-            AssertRejected(TextProtector.Load(path), key);
+            var tampered = bytes.ToArray();
+            tampered[i] ^= 0x04;
+            var ex = Record.Exception(() => TextProtector.Restore(tampered, key));
+            Assert.True(ex is CryptographicException or InvalidDataException,
+                $"Байт {i}: ожидалась ошибка целостности, получено {ex?.GetType().Name ?? "успешное восстановление"}.");
         }
-        finally { File.Delete(path); }
     }
 
     [Fact]
-    public void OldArrayFormat_IsRejectedWithClearMessage()
+    public void FailedRestore_LeavesNoPartialFile()
     {
-        var path = Path.GetTempFileName();
+        var (key, document) = Protect();
+        var dir = Directory.CreateTempSubdirectory().FullName;
         try
         {
-            File.WriteAllText(path, """[{"IsPrivateText":false,"Id":"AAAA","Text":"x"}]""");
-            var ex = Assert.Throws<InvalidDataException>(() => TextProtector.Load(path));
+            var data = Path.Combine(dir, "data.hxap");
+            var output = Path.Combine(dir, "out.txt");
+            var truncated = document with { Chunks = document.Chunks.Take(document.Chunks.Count - 1).ToList() };
+            File.WriteAllBytes(data, truncated.ToBytes());
+            Assert.ThrowsAny<CryptographicException>(() => TextProtector.RestoreFile(data, output, key));
+            Assert.Equal(new[] { data }, Directory.GetFiles(dir));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void OldJsonFormat_IsRejectedWithClearMessage()
+    {
+        var key = ProtectionKey.Create();
+        foreach (var json in new[] { """{"Format":"hex16-associative/2","Fragments":[]}""", """[{"IsPrivateText":false}]""" })
+        {
+            var ex = Assert.Throws<InvalidDataException>(() => TextProtector.Restore(Encoding.UTF8.GetBytes(json), key));
             Assert.Contains("прежней версией", ex.Message);
         }
-        finally { File.Delete(path); }
     }
 }
