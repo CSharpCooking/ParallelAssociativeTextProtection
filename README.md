@@ -85,7 +85,7 @@ src/ParallelAssociativeTextProtection/  консольное приложени�
   TextProtector.cs                      разбиение на блоки, regex, Parallel, гамма, HMAC, JSON
   Program.cs                            команды keygen / protect / restore / демо
 tests/AssociativeProtection.Tests/      xUnit-тесты
-  TestData/                             текст О. Селянкина «Когда труба зовёт» для проверки на большом объёме
+  SyntheticText.cs                      генератор большого русского текста для проверки на объёме
 ```
 
 ## Сборка и запуск
@@ -104,8 +104,11 @@ dotnet run --project src/ParallelAssociativeTextProtection -- protect --key key.
 dotnet run --project src/ParallelAssociativeTextProtection -- restore --key key.json --in protected.json --out restored.txt
 ```
 
-Тест `LargeTextTests` защищает в книге все слова, оканчивающиеся на «!»
-(`\w+!`, 394 слова), при размере блока 7 и 1000, и проверяет: число закрытых
+Тест `LargeTextTests` защищает все слова, оканчивающиеся на «!» (`\w+!`, 1159 слов),
+в тексте из 340 тыс. символов (605 КБ в UTF-8). Текст детерминированно строит
+`SyntheticText` из собственного словаря: кириллица с «ё», латиница, цифры, тире,
+кавычки «», прямая речь, абзацы CRLF, эмодзи. Чужих произведений в репозитории нет.
+Тест идёт при размере блока 7 и 1000 и проверяет: число закрытых
 фрагментов, отсутствие этих слов в открытом JSON и точное восстановление текста
 с ключом из файла. `IntegrityTests` проверяют, что подмена любого поля,
 перестановка `Id`/текста между фрагментами, удаление и дублирование фрагментов,
